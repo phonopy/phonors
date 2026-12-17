@@ -1,0 +1,1302 @@
+//! Degenerate sets of phonon bands found from the little group of q.
+//!
+//! This is the Rust version of `get_degenerate_ids_by_symmetry` in
+//! `phonopy/phonon/symmetry_adapted_modes.py`, which is its reference.  Each
+//! function here has the name of the function or method of that module that
+//! it corresponds to, and "step n" refers to the steps 1-6 in the docstring
+//! of the class `SymmetryAdaptedModes` there.  Step 5 is not run, as in
+//! `get_degenerate_ids_by_symmetry`.  Steps 1-3 are run with one random
+//! matrix Y given by the caller, and a q-point with a subspace that is not
+//! irreducible is reported to the caller, which runs it again with another
+//! Y as `_run_modes` does.  The equations and symbols are those of
+//! `doc/phonon-irreps.md` and `doc/symmetry-adapted-modes.md` of phonopy:
+//!
+//! - q: q-point in crystallographic coordinates (row vector).
+//! - x_j: position of atom j in crystallographic coordinates.
+//! - S = {R|t}: space-group operation with integer rotation R and
+//!   translation t in crystallographic coordinates.
+//! - Theta: complex conjugation.  An operation of the little group of q is
+//!   either a unitary operation S or an antiunitary operation S Theta,
+//!   which doc/phonon-irreps.md writes S_q and S^star Theta.
+//! - G = q R^-1 - q for S and G = -q R^-1 - q for S Theta.  S or S Theta
+//!   belongs to the little group of q when G is an integer vector.
+//! - T: 3N x 3N representation matrix of an operation, acting on C-type
+//!   eigenvectors e at q as e -> T e for S and e -> T conj(e) for S Theta.
+//!
+//! The steps of one q-point run single-threaded, and rayon spreads the
+//! q-points over cores.  faer is built without its rayon feature, so its
+//! matrix products run single-threaded (`Par::Seq`) inside this loop.
+//!
+//! Matrices are row-major slices of `Cmplx`.  A matrix of column vectors,
+//! such as the eigenvectors, has shape `(num_band, num_vecs)`, so that
+//! component `a` of vector `v` is at `a * num_vecs + v`, as in numpy.
+
+use std::collections::BTreeSet;
+use std::f64::consts::PI;
+
+use faer::linalg::matmul::matmul;
+use faer::mat::{Mat, MatRef};
+use faer::{c64, Accum, Par};
+use rayon::prelude::*;
+
+use crate::common::{
+    cmplx_add, cmplx_conj, cmplx_mul, cmplx_scale, Cmplx, MatD, Vec3D, CMPLX_ZERO,
+};
+use crate::diagonalize::{cmplx_as_c64, eigsh_one, EvdScratch};
+
+/// Data of the space-group operations that do not depend on q.
+///
+/// Counterpart of `_SpaceGroupData`, with the arrays that
+/// `_get_little_group_operations` uses.  The operations are indexed by
+/// `s = 0..num_ops` in all the arrays.
+pub struct SpaceGroupData<'a> {
+    /// R_cart, rotation matrices in Cartesian coordinates.
+    pub rotations_cartesian: &'a [MatD],
+    /// R^-1 in crystallographic coordinates.
+    pub inverse_rotations: &'a [MatD],
+    /// t in crystallographic coordinates.
+    pub translations: &'a [Vec3D],
+    /// `permutations[s * num_atom + j']` is the atom j to which operation s
+    /// sends atom j'.  Every value is smaller than `num_atom`.
+    pub permutations: &'a [usize],
+    /// Positions symmetrized over the space group, `(num_atom, 3)`.
+    pub positions: &'a [Vec3D],
+}
+
+/// Tolerances of the steps, given by the caller.
+///
+/// They are `SUBSPACE_TOLERANCE`, `CHARACTER_TOLERANCE`,
+/// `IRREDUCIBILITY_TOLERANCE` and `OVERLAP_TOLERANCE` of the Python module.
+#[derive(Clone, Copy)]
+pub struct Tolerances {
+    /// Relative tolerance of `get_eigenspaces_of_x`.
+    pub subspace: f64,
+    /// Tolerance of `group_by_characters`.
+    pub character: f64,
+    /// Tolerance of `is_irreducible`.
+    pub irreducibility: f64,
+    /// Tolerance of `get_degenerate_ids_of_eigenvectors`.
+    pub overlap: f64,
+}
+
+/// Representation matrix T of one little-group operation at q.
+///
+/// Counterpart of `LittleGroupOperation`.  T is
+///
+/// ```text
+/// T[3j + a, 3j' + b] = R_cart[a, b] * phases[j'] * delta(j, permutation[j'])
+/// ```
+///
+/// with T = V(G) Gamma^{C, q}(S) for a unitary operation S and
+/// T = V(G) Gamma^{C, -q}(S) for an antiunitary operation S Theta (Eqs.
+/// phirreps_t and phirreps_t_anti in doc/phonon-irreps.md).  It is kept as
+/// the permutation of atoms, one phase per atom and the 3 x 3 rotation.
+struct LittleGroupOperation<'a> {
+    rotation_cartesian: MatD,
+    /// Atom j' is sent to atom j = permutation[j'].
+    permutation: &'a [usize],
+    /// phases[j'] = exp(2 pi i (G . x_j - (q + G) . t)) with
+    /// j = permutation[j'] (Eq. phirreps_phase in doc/phonon-irreps.md).
+    phases: Vec<Cmplx>,
+    is_antiunitary: bool,
+}
+
+impl LittleGroupOperation<'_> {
+    /// Write T v, or T conj(v) for an antiunitary operation, into `out`.
+    ///
+    /// `vecs` and `out` are `(num_atom * 3, num_vecs)`.  For each column v,
+    /// the component of atom j' is rotated, multiplied by phases[j'] and
+    /// placed at atom permutation[j'].
+    fn transform_vectors(&self, vecs: &[Cmplx], num_vecs: usize, out: &mut [Cmplx]) {
+        let rot = &self.rotation_cartesian;
+        for (atom_src, &atom_dst) in self.permutation.iter().enumerate() {
+            let phase = self.phases[atom_src];
+            for v in 0..num_vecs {
+                let mut comps = [CMPLX_ZERO; 3];
+                for b in 0..3 {
+                    let z = vecs[(3 * atom_src + b) * num_vecs + v];
+                    comps[b] = if self.is_antiunitary {
+                        cmplx_conj(z)
+                    } else {
+                        z
+                    };
+                }
+                for a in 0..3 {
+                    let mut acc = CMPLX_ZERO;
+                    for b in 0..3 {
+                        acc = cmplx_add(acc, cmplx_scale(rot[a][b], comps[b]));
+                    }
+                    out[(3 * atom_dst + a) * num_vecs + v] = cmplx_mul(phase, acc);
+                }
+            }
+        }
+    }
+
+    /// Write T M T^dagger, or T conj(M) T^dagger for an antiunitary
+    /// operation, into `out`.
+    ///
+    /// `mat` and `out` are `(num_atom * 3, num_atom * 3)`.  The 3 x 3 block
+    /// M[j', k'] of atoms j' and k' becomes the block at atoms
+    /// (permutation[j'], permutation[k']):
+    ///
+    /// ```text
+    /// phases[j'] * conj(phases[k']) * R_cart M[j', k'] R_cart^T
+    /// ```
+    fn transform_matrix(&self, mat: &[Cmplx], out: &mut [Cmplx]) {
+        let num_band = 3 * self.permutation.len();
+        let rot = &self.rotation_cartesian;
+        for (row_src, &row_dst) in self.permutation.iter().enumerate() {
+            for (col_src, &col_dst) in self.permutation.iter().enumerate() {
+                let phase = cmplx_mul(self.phases[row_src], cmplx_conj(self.phases[col_src]));
+                let mut block = [[CMPLX_ZERO; 3]; 3];
+                for c in 0..3 {
+                    for d in 0..3 {
+                        let z = mat[(3 * row_src + c) * num_band + 3 * col_src + d];
+                        block[c][d] = if self.is_antiunitary {
+                            cmplx_conj(z)
+                        } else {
+                            z
+                        };
+                    }
+                }
+                // block R_cart^T
+                let mut right = [[CMPLX_ZERO; 3]; 3];
+                for c in 0..3 {
+                    for b in 0..3 {
+                        for d in 0..3 {
+                            right[c][b] =
+                                cmplx_add(right[c][b], cmplx_scale(rot[b][d], block[c][d]));
+                        }
+                    }
+                }
+                for a in 0..3 {
+                    for b in 0..3 {
+                        let mut acc = CMPLX_ZERO;
+                        for c in 0..3 {
+                            acc = cmplx_add(acc, cmplx_scale(rot[a][c], right[c][b]));
+                        }
+                        out[(3 * row_dst + a) * num_band + 3 * col_dst + b] = cmplx_mul(phase, acc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Return the operations of the little group of q, unitary ones first.
+///
+/// Counterpart of `_get_little_group_operations`.  `is_unitary` and
+/// `is_antiunitary` are the rows of `_get_little_group_masks` for `qpoint`,
+/// of length num_ops.  Within each part, the operations are in the order of
+/// `data`.  In the loop, sign is +1 for S and -1 for S Theta, and
+/// q_dst = sign q R^-1 = q + G, so that
+///
+/// ```text
+/// phases[j'] = exp(2 pi i (G . x_j - q_dst . t)),
+/// ```
+///
+/// where j = permutation_s[j'].
+fn get_little_group_operations<'a>(
+    qpoint: &Vec3D,
+    data: &SpaceGroupData<'a>,
+    is_unitary: &[bool],
+    is_antiunitary: &[bool],
+) -> Vec<LittleGroupOperation<'a>> {
+    let num_atom = data.positions.len();
+    let mut operations = Vec::new();
+    for (sign, members, antiunitary) in [(1.0, is_unitary, false), (-1.0, is_antiunitary, true)] {
+        for (s, _) in members.iter().enumerate().filter(|(_, &member)| member) {
+            let inv_rot = &data.inverse_rotations[s];
+            let mut q_dst = [0.0; 3];
+            for b in 0..3 {
+                for a in 0..3 {
+                    q_dst[b] += qpoint[a] * inv_rot[a][b];
+                }
+                q_dst[b] *= sign;
+            }
+            let permutation = &data.permutations[s * num_atom..(s + 1) * num_atom];
+            let translation = &data.translations[s];
+            let q_dot_t: f64 = (0..3).map(|a| q_dst[a] * translation[a]).sum();
+            let phases = permutation
+                .iter()
+                .map(|&atom_dst| {
+                    let position = &data.positions[atom_dst];
+                    let g_dot_x: f64 = (0..3).map(|a| (q_dst[a] - qpoint[a]) * position[a]).sum();
+                    let angle = 2.0 * PI * (g_dot_x - q_dot_t);
+                    [angle.cos(), angle.sin()]
+                })
+                .collect();
+            operations.push(LittleGroupOperation {
+                rotation_cartesian: data.rotations_cartesian[s],
+                permutation,
+                phases,
+                is_antiunitary: antiunitary,
+            });
+        }
+    }
+    operations
+}
+
+/// Return <M>, the average of M over the little group.
+///
+/// Counterpart of `SymmetryAdaptedModes._symmetrize`.  <M> = (sum over
+/// operations of T M T^dagger, with M replaced by conj(M) for antiunitary
+/// ones) / (number of operations), made Hermitian by
+/// (<M> + <M>^dagger) / 2.  `mat` is `(num_band, num_band)`.
+fn symmetrize(operations: &[LittleGroupOperation], mat: &[Cmplx], num_band: usize) -> Vec<Cmplx> {
+    let mut mat_sum = vec![CMPLX_ZERO; num_band * num_band];
+    let mut transformed = vec![CMPLX_ZERO; num_band * num_band];
+    for op in operations {
+        op.transform_matrix(mat, &mut transformed);
+        for (acc, z) in mat_sum.iter_mut().zip(&transformed) {
+            *acc = cmplx_add(*acc, *z);
+        }
+    }
+    let scale = 1.0 / operations.len() as f64;
+    let mut mat_sym = vec![CMPLX_ZERO; num_band * num_band];
+    for i in 0..num_band {
+        for j in 0..num_band {
+            let z = cmplx_add(
+                mat_sum[i * num_band + j],
+                cmplx_conj(mat_sum[j * num_band + i]),
+            );
+            mat_sym[i * num_band + j] = cmplx_scale(0.5 * scale, z);
+        }
+    }
+    mat_sym
+}
+
+/// Return X and D_sym of step 1.
+///
+/// Counterpart of
+/// `SymmetryAdaptedModes._symmetrize_random_and_dynamical_matrices`.
+/// `random_matrix` is (Y + Y^dagger) / 2 of `_get_random_hermitian_matrix`
+/// and `dynamical_matrix` is the C-type dynamical matrix D at q.
+fn symmetrize_random_and_dynamical_matrices(
+    operations: &[LittleGroupOperation],
+    random_matrix: &[Cmplx],
+    dynamical_matrix: &[Cmplx],
+    num_band: usize,
+) -> (Vec<Cmplx>, Vec<Cmplx>) {
+    (
+        symmetrize(operations, random_matrix, num_band),
+        symmetrize(operations, dynamical_matrix, num_band),
+    )
+}
+
+/// Return the eigenvalues and eigenvectors of Hermitian matrices.
+///
+/// Counterpart of `_eigh`.  Each matrix is `(n, n)` with n given by its
+/// length, and n may differ between the matrices.  The eigenvalues are in
+/// ascending order and the eigenvectors are in columns.
+fn eigh(mats: &[Vec<Cmplx>]) -> Vec<(Vec<f64>, Vec<Cmplx>)> {
+    mats.iter()
+        .map(|mat| {
+            let size = (mat.len() as f64).sqrt().round() as usize;
+            let mut vals = vec![0.0; size];
+            let mut vecs = vec![CMPLX_ZERO; size * size];
+            let mut scratch = EvdScratch::new(size);
+            eigsh_one(mat, size, &mut vals, &mut vecs, &mut scratch);
+            (vals, vecs)
+        })
+        .collect()
+}
+
+/// Return the bounds of the eigenspaces of X of step 2.
+///
+/// Counterpart of `SymmetryAdaptedModes._get_eigenspaces_of_x`, which
+/// returns the bases U_k themselves.  Here, columns `bounds[k]..bounds[k+1]`
+/// of the eigenvectors of X span U_k.  Neighbouring eigenvalues with
+/// lambda_(i+1) - lambda_i <= subspace_tolerance * max(max|lambda|, 1) are
+/// put in the same subspace.  `x_vals` are in ascending order.  Each U_k is
+/// invariant under the operations.  It is irreducible except by chance, and
+/// this is checked by `is_irreducible`.
+fn get_eigenspaces_of_x(x_vals: &[f64], subspace_tolerance: f64) -> Vec<usize> {
+    let num_band = x_vals.len();
+    let max_abs = x_vals.iter().fold(1.0_f64, |acc, val| acc.max(val.abs()));
+    let tolerance = subspace_tolerance * max_abs;
+    let mut bounds = vec![0];
+    for i in 1..num_band {
+        if x_vals[i] - x_vals[i - 1] > tolerance {
+            bounds.push(i);
+        }
+    }
+    bounds.push(num_band);
+    bounds
+}
+
+/// Return chi_k(S) = Tr(U_k^dagger T(S) U_k) for the unitary S.
+///
+/// Counterpart of `SymmetryAdaptedModes._get_characters`.  The bases side
+/// by side, U = (U_1, U_2, ...), are the eigenvectors `x_vecs` of X,
+/// `(num_band, num_band)`, and `bounds` are those of
+/// `get_eigenspaces_of_x`.  Each unitary operation, `operations[..num_unitary]`,
+/// is applied once to U, and chi_k(S) = Tr(U_k^dagger (T(S) U)_k), where
+/// (T(S) U)_k are the columns `bounds[k]..bounds[k+1]` of T(S) U.
+/// `characters[k][s]` is chi_k of operation s.
+fn get_characters(
+    operations: &[LittleGroupOperation],
+    num_unitary: usize,
+    x_vecs: &[Cmplx],
+    bounds: &[usize],
+) -> Vec<Vec<Cmplx>> {
+    let num_band = bounds[bounds.len() - 1];
+    let mut characters = vec![vec![CMPLX_ZERO; num_unitary]; bounds.len() - 1];
+    let mut transformed = vec![CMPLX_ZERO; num_band * num_band];
+    for (s, op) in operations[..num_unitary].iter().enumerate() {
+        op.transform_vectors(x_vecs, num_band, &mut transformed);
+        for (k, chars) in characters.iter_mut().enumerate() {
+            let mut acc = CMPLX_ZERO;
+            for a in 0..num_band {
+                for idx in a * num_band + bounds[k]..a * num_band + bounds[k + 1] {
+                    acc = cmplx_add(acc, cmplx_mul(cmplx_conj(x_vecs[idx]), transformed[idx]));
+                }
+            }
+            chars[s] = acc;
+        }
+    }
+    characters
+}
+
+/// Return whether every invariant subspace U_k is irreducible.
+///
+/// Counterpart of `SymmetryAdaptedModes._is_irreducible`.  U_k is
+/// irreducible if and only if n_V = 1 for V = U_k, where n_V is defined
+/// around Eq. phirreps_irreducibility in doc/phonon-irreps.md.  With the
+/// number |G_q| = num_unitary of unitary operations, n^G_V of Eq.
+/// phirreps_irreducibility_sums is
+///
+/// ```text
+/// n^G_V = sum over S in G_q of |chi_k(S)|^2 / |G_q|,
+/// ```
+///
+/// and n^A_V of the same equation is given by `get_antiunitary_sum`.
+///
+/// - When A_q is empty, n_V = n^G_V.
+/// - When A_q is not empty, n_V = (n^G_V + n^A_V) / 2
+///   (Eq. phirreps_irreducibility).  n^G_V = 1 means that U_k is
+///   irreducible under G_q alone, and then it is irreducible under G_q and
+///   A_q together.  n^A_V is therefore computed only for the subspaces with
+///   n^G_V other than 1.
+///
+/// n^G_V and n_V are compared with 1 by `irreducibility_tolerance`.
+/// `x_vecs` and `bounds` give U_k as in `get_characters`, and `characters`
+/// are those of `get_characters`.
+fn is_irreducible(
+    operations: &[LittleGroupOperation],
+    num_unitary: usize,
+    x_vecs: &[Cmplx],
+    bounds: &[usize],
+    characters: &[Vec<Cmplx>],
+    irreducibility_tolerance: f64,
+) -> bool {
+    let num_band = bounds[bounds.len() - 1];
+    let unitary_sums: Vec<f64> = characters
+        .iter()
+        .map(|chars| {
+            chars.iter().map(|z| z[0] * z[0] + z[1] * z[1]).sum::<f64>() / num_unitary as f64
+        })
+        .collect();
+    if num_unitary == operations.len() {
+        unitary_sums
+            .iter()
+            .all(|n_g| (n_g - 1.0).abs() < irreducibility_tolerance)
+    } else {
+        unitary_sums.iter().enumerate().all(|(k, &n_g)| {
+            (n_g - 1.0).abs() < irreducibility_tolerance || {
+                let columns: Vec<usize> = (bounds[k]..bounds[k + 1]).collect();
+                let basis = select_columns(x_vecs, num_band, &columns);
+                let n_a = get_antiunitary_sum(operations, num_unitary, &basis, columns.len());
+                ((n_g + n_a) / 2.0 - 1.0).abs() < irreducibility_tolerance
+            }
+        })
+    }
+}
+
+/// Return n^A_V of Eq. phirreps_irreducibility_sums for V = basis.
+///
+/// Counterpart of `SymmetryAdaptedModes._get_antiunitary_sum`:
+///
+/// ```text
+/// n^A_V = sum over S Theta in A_q of
+///         tr(Gamma_V(S Theta) conj(Gamma_V(S Theta))) / |G_q|
+/// ```
+///
+/// with Gamma_V(S Theta) = V^dagger T(S Theta) conj(V) (Eq.
+/// phirreps_gamma_u_anti in doc/phonon-irreps.md), where
+/// `transform_vectors` of an antiunitary operation gives T(S Theta) conj(V).
+/// The antiunitary operations are `operations[num_unitary..]`, and |G_q| is
+/// num_unitary.  `basis` is an orthonormal basis V of an invariant subspace,
+/// `(num_band, dim)`.
+fn get_antiunitary_sum(
+    operations: &[LittleGroupOperation],
+    num_unitary: usize,
+    basis: &[Cmplx],
+    dim: usize,
+) -> f64 {
+    let num_band = basis.len() / dim;
+    let mut transformed = vec![CMPLX_ZERO; basis.len()];
+    let mut antiunitary_sum = 0.0;
+    for op in &operations[num_unitary..] {
+        op.transform_vectors(basis, dim, &mut transformed);
+        let gamma = mat_mul(
+            mat_ref(basis, num_band, dim).adjoint(),
+            mat_ref(&transformed, num_band, dim),
+        );
+        for i in 0..dim {
+            for j in 0..dim {
+                // Re(gamma[i, j] * conj(gamma[j, i]))
+                let (z, w) = (gamma[i * dim + j], gamma[j * dim + i]);
+                antiunitary_sum += z[0] * w[0] + z[1] * w[1];
+            }
+        }
+    }
+    antiunitary_sum / num_unitary as f64
+}
+
+/// Group the subspaces by their characters of the unitary operations.
+///
+/// Counterpart of `SymmetryAdaptedModes._group_by_characters` (step 3).
+/// Subspaces k and k' belong to the same type when max over the unitary S
+/// of |chi_k(S) - chi_k'(S)| < character_tolerance.  The identity E is one
+/// of the unitary operations, and chi_k(E) = d_k, so subspaces of the same
+/// type have the same dimension.  `characters` are those of
+/// `get_characters`.
+///
+/// Every pair of subspaces is compared first.  The first subspace of each
+/// type is one that no earlier subspace has the same characters as, and the
+/// members of the type are the subspaces with its characters.  When "the
+/// same characters" is not transitive within the tolerance, a subspace can
+/// be counted in two types or in none, and this is returned as the error,
+/// whose message has no full stop so that the caller can append the
+/// q-point.
+///
+/// One list of members k is returned for each type mu, in increasing order
+/// of k, and the types are in the order in which their first subspace
+/// appears.  The characters of each type, which the Python method also
+/// returns, are not returned, because they are not needed for the
+/// degenerate ids.
+fn group_by_characters(
+    characters: &[Vec<Cmplx>],
+    character_tolerance: f64,
+) -> Result<Vec<Vec<usize>>, String> {
+    let num_subspaces = characters.len();
+    let is_same: Vec<Vec<bool>> = characters
+        .iter()
+        .map(|chars| {
+            characters
+                .iter()
+                .map(|other| {
+                    let max_diff = chars
+                        .iter()
+                        .zip(other)
+                        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+                        .fold(0.0_f64, f64::max);
+                    max_diff < character_tolerance
+                })
+                .collect()
+        })
+        .collect();
+    let irrep_types: Vec<Vec<usize>> = (0..num_subspaces)
+        .filter(|&k| !is_same[k][..k].iter().any(|&same| same))
+        .map(|first| (0..num_subspaces).filter(|&k| is_same[first][k]).collect())
+        .collect();
+    let mut counted: Vec<usize> = irrep_types.iter().flatten().copied().collect();
+    counted.sort_unstable();
+    if counted.iter().copied().eq(0..num_subspaces) {
+        Ok(irrep_types)
+    } else {
+        Err(format!(
+            "Subspaces could not be grouped by their characters within \
+             CHARACTER_TOLERANCE={character_tolerance:e}"
+        ))
+    }
+}
+
+/// Subspaces U_k of step 2 and their types of step 3.
+struct IrreducibleDecomposition {
+    /// Columns `bounds[k]..bounds[k+1]` of the eigenvectors of X span U_k.
+    bounds: Vec<usize>,
+    /// Members k of each type, from `group_by_characters`.
+    irrep_types: Vec<Vec<usize>>,
+}
+
+/// Run steps 2 and 3.
+///
+/// Counterpart of `SymmetryAdaptedModes._get_irreducible_decomposition`.
+/// The subspaces U_k of `get_eigenspaces_of_x` are grouped into types by
+/// `group_by_characters` only when every U_k is irreducible by
+/// `is_irreducible`, and `Ok(None)` is returned when a subspace is not.
+/// `x_vals` and `x_vecs` are the eigenvalues and eigenvectors of X.  The
+/// error is that of `group_by_characters`.
+fn get_irreducible_decomposition(
+    operations: &[LittleGroupOperation],
+    num_unitary: usize,
+    x_vals: &[f64],
+    x_vecs: &[Cmplx],
+    tolerances: &Tolerances,
+) -> Result<Option<IrreducibleDecomposition>, String> {
+    let bounds = get_eigenspaces_of_x(x_vals, tolerances.subspace);
+    let characters = get_characters(operations, num_unitary, x_vecs, &bounds);
+    let decomposition = if is_irreducible(
+        operations,
+        num_unitary,
+        x_vecs,
+        &bounds,
+        &characters,
+        tolerances.irreducibility,
+    ) {
+        Some(IrreducibleDecomposition {
+            irrep_types: group_by_characters(&characters, tolerances.character)?,
+            bounds,
+        })
+    } else {
+        None
+    };
+    Ok(decomposition)
+}
+
+/// Eigenvectors and degenerate sets of `SymmetryAdaptedModes`.
+struct Modes {
+    /// Column i is the eigenvector of band i, `(num_band, num_band)`.
+    eigenvectors: Vec<Cmplx>,
+    /// Band indices of each degenerate set.
+    degenerate_sets: Vec<Vec<usize>>,
+}
+
+/// Run the rest of step 4 and step 6.
+///
+/// Counterpart of `SymmetryAdaptedModes._set_modes` with align=False.
+/// `irrep_types` are those of `get_irreducible_decomposition`, `bases` are
+/// B_mu of step 4, `(num_band, m_mu d_mu)`, and `eigenpairs` are the
+/// eigenvalues and eigenvectors of B_mu^dagger D_sym B_mu, for each type mu.
+/// Within a type mu, the eigenvalues are taken in consecutive chunks of
+/// d_mu, where d_mu is the number of columns of B_mu divided by the number
+/// m_mu of subspaces of the type, and the eigenvalue of a set is the mean
+/// of its chunk.  The frequencies and the characters, which the degenerate
+/// ids do not need, are not computed.
+fn set_modes(
+    irrep_types: &[Vec<usize>],
+    bases: &[Vec<Cmplx>],
+    eigenpairs: &[(Vec<f64>, Vec<Cmplx>)],
+    num_band: usize,
+) -> Modes {
+    let mut eigvals: Vec<f64> = Vec::new();
+    // Eigenvectors of each set, (num_band, dim)
+    let mut eigvecs: Vec<Vec<Cmplx>> = Vec::new();
+    for ((members, basis), (vals, vecs_in_basis)) in irrep_types.iter().zip(bases).zip(eigenpairs) {
+        let width = vals.len();
+        let dim = width / members.len();
+        let vecs = mat_mul(
+            mat_ref(basis, num_band, width),
+            mat_ref(vecs_in_basis, width, width),
+        );
+        for k in 0..members.len() {
+            let chunk = k * dim..(k + 1) * dim;
+            eigvals.push(vals[chunk.clone()].iter().sum::<f64>() / dim as f64);
+            let mut set_vecs = Vec::with_capacity(num_band * dim);
+            for a in 0..num_band {
+                set_vecs.extend_from_slice(&vecs[a * width + chunk.start..a * width + chunk.end]);
+            }
+            eigvecs.push(set_vecs);
+        }
+    }
+
+    // Step 6
+    let mut order: Vec<usize> = (0..eigvals.len()).collect();
+    order.sort_by(|&i, &j| {
+        eigvals[i]
+            .partial_cmp(&eigvals[j])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut eigenvectors = vec![CMPLX_ZERO; num_band * num_band];
+    let mut degenerate_sets = Vec::with_capacity(order.len());
+    let mut start = 0;
+    for &k in &order {
+        let dim = eigvecs[k].len() / num_band;
+        for a in 0..num_band {
+            eigenvectors[a * num_band + start..a * num_band + start + dim]
+                .copy_from_slice(&eigvecs[k][a * dim..(a + 1) * dim]);
+        }
+        degenerate_sets.push((start..start + dim).collect());
+        start += dim;
+    }
+    Modes {
+        eigenvectors,
+        degenerate_sets,
+    }
+}
+
+/// Write degenerate ids of given eigenvectors from sets of another basis.
+///
+/// Counterpart of `_get_degenerate_ids_of_eigenvectors`.  With the
+/// eigenvectors E of `set_modes` and the given ones e_j, the weight of band
+/// j in set k is
+///
+/// ```text
+/// w[k, j] = sum over i in set k of |E[:, i]^dagger e_j|^2.
+/// ```
+///
+/// Band j belongs to set k when w[k, j] > overlap_tolerance, and to the set
+/// of its largest weight.  Bands that belong to a common set are put in one
+/// degenerate set, also through other bands.  `degenerate_ids[j]` receives
+/// the smallest band index in the degenerate set of band j.
+/// `modes_eigenvectors` and `eigenvectors` are `(num_band, num_band)`.
+fn get_degenerate_ids_of_eigenvectors(
+    modes_eigenvectors: &[Cmplx],
+    degenerate_sets: &[Vec<usize>],
+    eigenvectors: &[Cmplx],
+    overlap_tolerance: f64,
+    degenerate_ids: &mut [i64],
+) {
+    let num_band = degenerate_ids.len();
+    let products = mat_mul(
+        mat_ref(modes_eigenvectors, num_band, num_band).adjoint(),
+        mat_ref(eigenvectors, num_band, num_band),
+    );
+    let weights: Vec<Vec<f64>> = degenerate_sets
+        .iter()
+        .map(|band_set| {
+            (0..num_band)
+                .map(|j| {
+                    band_set
+                        .iter()
+                        .map(|&i| {
+                            let z = products[i * num_band + j];
+                            z[0] * z[0] + z[1] * z[1]
+                        })
+                        .sum()
+                })
+                .collect()
+        })
+        .collect();
+    let mut belongs: Vec<Vec<bool>> = weights
+        .iter()
+        .map(|row| row.iter().map(|&w| w > overlap_tolerance).collect())
+        .collect();
+    for j in 0..num_band {
+        // First maximum, as numpy.argmax
+        let mut largest = 0;
+        for k in 1..weights.len() {
+            if weights[k][j] > weights[largest][j] {
+                largest = k;
+            }
+        }
+        belongs[largest][j] = true;
+    }
+
+    // Union-find whose root is the smallest band index of each component
+    let mut parent: Vec<usize> = (0..num_band).collect();
+    fn find(parent: &mut [usize], mut j: usize) -> usize {
+        while parent[j] != j {
+            parent[j] = parent[parent[j]];
+            j = parent[j];
+        }
+        j
+    }
+    for members in &belongs {
+        let roots: BTreeSet<usize> = (0..num_band)
+            .filter(|&j| members[j])
+            .map(|j| find(&mut parent, j))
+            .collect();
+        let mut roots = roots.into_iter();
+        if let Some(first) = roots.next() {
+            for root in roots {
+                parent[root] = first;
+            }
+        }
+    }
+    for j in 0..num_band {
+        degenerate_ids[j] = find(&mut parent, j) as i64;
+    }
+}
+
+/// Run steps 1-4 and 6 for one q-point and one matrix Y.
+///
+/// Counterpart of `_run_modes` with align=False, for one instance and one
+/// of its attempts.  `operations` are those of
+/// `get_little_group_operations`, `dynamical_matrix` is `(num_band,
+/// num_band)`, and `random_matrix` is that of `_get_random_hermitian_matrix`
+/// for the seed of the attempt.  `Ok(None)` is returned when a subspace is
+/// not irreducible, and then `_run_modes` would try the next Y, which is
+/// left to the caller.  The error is that of `group_by_characters`.
+fn run_modes(
+    operations: &[LittleGroupOperation],
+    dynamical_matrix: &[Cmplx],
+    random_matrix: &[Cmplx],
+    num_band: usize,
+    tolerances: &Tolerances,
+) -> Result<Option<Modes>, String> {
+    let num_unitary = operations.iter().filter(|op| !op.is_antiunitary).count();
+
+    // Steps 1-3
+    let (x, dm_sym) = symmetrize_random_and_dynamical_matrices(
+        operations,
+        random_matrix,
+        dynamical_matrix,
+        num_band,
+    );
+    let mut x_vals = vec![0.0; num_band];
+    let mut x_vecs = vec![CMPLX_ZERO; num_band * num_band];
+    eigsh_one(
+        &x,
+        num_band,
+        &mut x_vals,
+        &mut x_vecs,
+        &mut EvdScratch::new(num_band),
+    );
+    let decomposition =
+        get_irreducible_decomposition(operations, num_unitary, &x_vals, &x_vecs, tolerances)?;
+
+    // Step 4
+    let modes = decomposition.map(
+        |IrreducibleDecomposition {
+             bounds,
+             irrep_types,
+         }| {
+            let bases: Vec<Vec<Cmplx>> = irrep_types
+                .iter()
+                .map(|members| {
+                    let columns: Vec<usize> = members
+                        .iter()
+                        .flat_map(|&k| bounds[k]..bounds[k + 1])
+                        .collect();
+                    select_columns(&x_vecs, num_band, &columns)
+                })
+                .collect();
+            let blocks: Vec<Vec<Cmplx>> = bases
+                .iter()
+                .map(|basis| {
+                    let width = basis.len() / num_band;
+                    let basis_ref = mat_ref(basis, num_band, width);
+                    let dm_basis = mat_mul(mat_ref(&dm_sym, num_band, num_band), basis_ref);
+                    mat_mul(basis_ref.adjoint(), mat_ref(&dm_basis, num_band, width))
+                })
+                .collect();
+            // Rest of step 4 and step 6
+            set_modes(&irrep_types, &bases, &eigh(&blocks), num_band)
+        },
+    );
+    Ok(modes)
+}
+
+/// Write the degenerate ids of the bands at one q-point.
+///
+/// Runs `run_modes` and then `get_degenerate_ids_of_eigenvectors`, as
+/// `get_degenerate_ids_by_symmetry` does for each q-point.
+/// `dynamical_matrix` and `eigenvectors` are `(num_band, num_band)`,
+/// `random_matrix` is that of `_get_random_hermitian_matrix`, and
+/// `is_unitary` and `is_antiunitary` are the rows of
+/// `_get_little_group_masks` for `qpoint`.  Returns whether the subspaces
+/// were irreducible; when they were not, `degenerate_ids` is not written.
+/// The error is that of `group_by_characters` with `qpoint` appended.
+fn get_degenerate_ids_at_qpoint(
+    qpoint: &Vec3D,
+    dynamical_matrix: &[Cmplx],
+    eigenvectors: &[Cmplx],
+    random_matrix: &[Cmplx],
+    is_unitary: &[bool],
+    is_antiunitary: &[bool],
+    data: &SpaceGroupData,
+    tolerances: &Tolerances,
+    degenerate_ids: &mut [i64],
+) -> Result<bool, String> {
+    let num_band = degenerate_ids.len();
+    let operations = get_little_group_operations(qpoint, data, is_unitary, is_antiunitary);
+    let modes = run_modes(
+        &operations,
+        dynamical_matrix,
+        random_matrix,
+        num_band,
+        tolerances,
+    )
+    .map_err(|message| format!("{message} at q-point {qpoint:?}."))?;
+    let is_irreducible = match modes {
+        Some(modes) => {
+            get_degenerate_ids_of_eigenvectors(
+                &modes.eigenvectors,
+                &modes.degenerate_sets,
+                eigenvectors,
+                tolerances.overlap,
+                degenerate_ids,
+            );
+            true
+        }
+        None => false,
+    };
+    Ok(is_irreducible)
+}
+
+/// Write the degenerate ids of the bands at q-points, parallel over them.
+///
+/// The core of `get_degenerate_ids_by_symmetry`, for the q-points whose
+/// little group is not trivial, with one matrix Y.  With nq q-points,
+/// num_ops operations and nb bands:
+///
+/// - `qpoints`: `(nq, 3)`.
+/// - `dynamical_matrices`, `eigenvectors`: `(nq, nb, nb)`, the C-type
+///   dynamical matrices and the eigenvectors in columns to number.
+/// - `random_matrix`: `(nb, nb)`, shared by all the q-points.
+/// - `is_unitary`, `is_antiunitary`: `(nq, num_ops)`.
+/// - `degenerate_ids`: `(nq, nb)`, receives the smallest band index in the
+///   degenerate set of each band.
+/// - `is_irreducible`: `(nq,)`, receives whether the subspaces of each
+///   q-point were irreducible.  Where it is false, the row of
+///   `degenerate_ids` is not written, and the caller runs the q-point again
+///   with another Y.
+///
+/// The error is that of `get_degenerate_ids_at_qpoint` at one of the
+/// q-points.
+pub fn degenerate_ids_by_symmetry(
+    qpoints: &[Vec3D],
+    dynamical_matrices: &[Cmplx],
+    eigenvectors: &[Cmplx],
+    random_matrix: &[Cmplx],
+    is_unitary: &[bool],
+    is_antiunitary: &[bool],
+    data: &SpaceGroupData,
+    tolerances: &Tolerances,
+    num_band: usize,
+    degenerate_ids: &mut [i64],
+    is_irreducible: &mut [bool],
+) -> Result<(), String> {
+    if num_band == 0 {
+        is_irreducible.fill(true);
+        return Ok(());
+    }
+    let num_ops = data.rotations_cartesian.len();
+    let mat_size = num_band * num_band;
+    degenerate_ids
+        .par_chunks_mut(num_band)
+        .zip(is_irreducible.par_iter_mut())
+        .enumerate()
+        .try_for_each(|(iq, (ids, irreducible))| {
+            *irreducible = get_degenerate_ids_at_qpoint(
+                &qpoints[iq],
+                &dynamical_matrices[iq * mat_size..(iq + 1) * mat_size],
+                &eigenvectors[iq * mat_size..(iq + 1) * mat_size],
+                random_matrix,
+                &is_unitary[iq * num_ops..(iq + 1) * num_ops],
+                &is_antiunitary[iq * num_ops..(iq + 1) * num_ops],
+                data,
+                tolerances,
+                ids,
+            )?;
+            Ok(())
+        })
+}
+
+/// Return the given columns of a row-major `(nrows, ncols)` matrix.
+///
+/// The result is row-major `(nrows, columns.len())`, the columns in the
+/// order of `columns`.
+fn select_columns(mat: &[Cmplx], ncols: usize, columns: &[usize]) -> Vec<Cmplx> {
+    let nrows = mat.len() / ncols;
+    let mut out = Vec::with_capacity(nrows * columns.len());
+    for a in 0..nrows {
+        out.extend(columns.iter().map(|&col| mat[a * ncols + col]));
+    }
+    out
+}
+
+/// View a row-major `(nrows, ncols)` slice as a faer matrix.
+fn mat_ref(s: &[Cmplx], nrows: usize, ncols: usize) -> MatRef<'_, c64> {
+    MatRef::from_row_major_slice(cmplx_as_c64(s), nrows, ncols)
+}
+
+/// Return lhs rhs as a row-major slice, computed by faer with `Par::Seq`.
+fn mat_mul<L, R>(lhs: MatRef<'_, L>, rhs: MatRef<'_, R>) -> Vec<Cmplx>
+where
+    L: faer::traits::Conjugate<Canonical = c64>,
+    R: faer::traits::Conjugate<Canonical = c64>,
+{
+    let mut product: Mat<c64> = Mat::zeros(lhs.nrows(), rhs.ncols());
+    matmul(
+        product.as_mut(),
+        Accum::Replace,
+        lhs,
+        rhs,
+        c64::new(1.0, 0.0),
+        Par::Seq,
+    );
+    let mut out = Vec::with_capacity(lhs.nrows() * rhs.ncols());
+    for i in 0..lhs.nrows() {
+        for j in 0..rhs.ncols() {
+            let z = product[(i, j)];
+            out.push([z.re, z.im]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic complex values for tests, without an RNG dependency.
+    fn fixture_values(len: usize, seed: usize) -> Vec<Cmplx> {
+        (0..len)
+            .map(|i| {
+                let re = ((i * 7 + seed * 3) % 11) as f64 - 5.0;
+                let im = ((i * 5 + seed * 2) % 9) as f64 - 4.0;
+                [re, im]
+            })
+            .collect()
+    }
+
+    /// An operation on three atoms with a permutation, non-trivial phases
+    /// and an orthogonal Cartesian rotation (four-fold about z).
+    fn fixture_operation(permutation: &[usize], is_antiunitary: bool) -> LittleGroupOperation<'_> {
+        LittleGroupOperation {
+            rotation_cartesian: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            permutation,
+            phases: (0..permutation.len())
+                .map(|j| {
+                    let angle = 0.7 * (j as f64 + 1.0);
+                    [angle.cos(), angle.sin()]
+                })
+                .collect(),
+            is_antiunitary,
+        }
+    }
+
+    /// Dense T of the definition in the docstring of LittleGroupOperation.
+    fn dense_matrix(op: &LittleGroupOperation) -> Vec<Cmplx> {
+        let num_band = 3 * op.permutation.len();
+        let mut dense = vec![CMPLX_ZERO; num_band * num_band];
+        for (atom_src, &atom_dst) in op.permutation.iter().enumerate() {
+            for a in 0..3 {
+                for b in 0..3 {
+                    dense[(3 * atom_dst + a) * num_band + 3 * atom_src + b] =
+                        cmplx_scale(op.rotation_cartesian[a][b], op.phases[atom_src]);
+                }
+            }
+        }
+        dense
+    }
+
+    fn conj_all(s: &[Cmplx]) -> Vec<Cmplx> {
+        s.iter().map(|&z| cmplx_conj(z)).collect()
+    }
+
+    fn assert_close(a: &[Cmplx], b: &[Cmplx]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!(
+                (x[0] - y[0]).abs() < 1e-12 && (x[1] - y[1]).abs() < 1e-12,
+                "element {i}: {x:?} vs {y:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transform_vectors_matches_dense_matrix() {
+        let permutation = [2, 0, 1];
+        let num_band = 9;
+        let num_vecs = 4;
+        let vecs = fixture_values(num_band * num_vecs, 1);
+        for is_antiunitary in [false, true] {
+            let op = fixture_operation(&permutation, is_antiunitary);
+            let mut out = vec![CMPLX_ZERO; num_band * num_vecs];
+            op.transform_vectors(&vecs, num_vecs, &mut out);
+            let input = if is_antiunitary {
+                conj_all(&vecs)
+            } else {
+                vecs.clone()
+            };
+            let expected = mat_mul(
+                mat_ref(&dense_matrix(&op), num_band, num_band),
+                mat_ref(&input, num_band, num_vecs),
+            );
+            assert_close(&out, &expected);
+        }
+    }
+
+    #[test]
+    fn transform_matrix_matches_dense_matrix() {
+        let permutation = [1, 2, 0];
+        let num_band = 9;
+        let mat = fixture_values(num_band * num_band, 2);
+        for is_antiunitary in [false, true] {
+            let op = fixture_operation(&permutation, is_antiunitary);
+            let mut out = vec![CMPLX_ZERO; num_band * num_band];
+            op.transform_matrix(&mat, &mut out);
+            let input = if is_antiunitary {
+                conj_all(&mat)
+            } else {
+                mat.clone()
+            };
+            let dense = dense_matrix(&op);
+            let left = mat_mul(
+                mat_ref(&dense, num_band, num_band),
+                mat_ref(&input, num_band, num_band),
+            );
+            let expected = mat_mul(
+                mat_ref(&left, num_band, num_band),
+                mat_ref(&dense, num_band, num_band).adjoint(),
+            );
+            assert_close(&out, &expected);
+        }
+    }
+
+    fn identity(num_band: usize) -> Vec<Cmplx> {
+        let mut mat = vec![CMPLX_ZERO; num_band * num_band];
+        for i in 0..num_band {
+            mat[i * num_band + i] = [1.0, 0.0];
+        }
+        mat
+    }
+
+    const TOLERANCES: Tolerances = Tolerances {
+        subspace: 1e-8,
+        character: 1e-5,
+        irreducibility: 1e-5,
+        overlap: 1e-2,
+    };
+
+    #[test]
+    fn eigenspaces_of_x_split_at_gaps() {
+        let bounds = get_eigenspaces_of_x(&[-2.0, -2.0, 0.5, 3.0, 3.0, 3.0], 1e-8);
+        assert_eq!(bounds, vec![0, 2, 3, 6]);
+    }
+
+    #[test]
+    fn degenerate_ids_join_mixed_sets() {
+        // E = identity with sets {0}, {1}, {2}, {3}.  Bands 1 and 2 of the
+        // given eigenvectors mix E_1 and E_2, so they form one set.
+        let num_band = 4;
+        let mut given = identity(num_band);
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        given[num_band + 1] = [c, 0.0];
+        given[num_band + 2] = [c, 0.0];
+        given[2 * num_band + 1] = [c, 0.0];
+        given[2 * num_band + 2] = [-c, 0.0];
+        let sets: Vec<Vec<usize>> = (0..num_band).map(|i| vec![i]).collect();
+        let mut ids = vec![0i64; num_band];
+        get_degenerate_ids_of_eigenvectors(&identity(num_band), &sets, &given, 1e-2, &mut ids);
+        assert_eq!(ids, vec![0, 1, 1, 3]);
+    }
+
+    /// One atom at the origin with the operations {E, C4z, C2z, C4z^3}.
+    ///
+    /// The unitary group is abelian, so x + iy and x - iy are separate
+    /// one-dimensional irreps at q = 0.  With time reversal they are joined
+    /// into one irreducible subspace of two bands, and z is one of its own.
+    struct C4zFixture {
+        rotations: Vec<MatD>,
+        inverse_rotations: Vec<MatD>,
+        translations: Vec<Vec3D>,
+        permutations: Vec<usize>,
+        positions: Vec<Vec3D>,
+    }
+
+    impl C4zFixture {
+        fn new() -> Self {
+            let rotations: Vec<MatD> = vec![
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+                [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ];
+            // Inverse of an orthogonal matrix is its transpose
+            let inverse_rotations: Vec<MatD> = rotations
+                .iter()
+                .map(|r| {
+                    let mut t = [[0.0; 3]; 3];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            t[a][b] = r[b][a];
+                        }
+                    }
+                    t
+                })
+                .collect();
+            Self {
+                rotations,
+                inverse_rotations,
+                translations: vec![[0.0; 3]; 4],
+                permutations: vec![0; 4],
+                positions: vec![[0.0; 3]],
+            }
+        }
+
+        /// Return the little-group operations at q = 0.
+        fn operations(&self, with_time_reversal: bool) -> Vec<LittleGroupOperation<'_>> {
+            let data = SpaceGroupData {
+                rotations_cartesian: &self.rotations,
+                inverse_rotations: &self.inverse_rotations,
+                translations: &self.translations,
+                permutations: &self.permutations,
+                positions: &self.positions,
+            };
+            get_little_group_operations(&[0.0; 3], &data, &[true; 4], &[with_time_reversal; 4])
+        }
+    }
+
+    /// (Y + Y^dagger) / 2 of fixed values Y, as a generic random matrix.
+    fn fixture_random_matrix(num_band: usize) -> Vec<Cmplx> {
+        let y = fixture_values(num_band * num_band, 3);
+        let mut h = vec![CMPLX_ZERO; num_band * num_band];
+        for i in 0..num_band {
+            for j in 0..num_band {
+                h[i * num_band + j] = cmplx_scale(
+                    0.5,
+                    cmplx_add(y[i * num_band + j], cmplx_conj(y[j * num_band + i])),
+                );
+            }
+        }
+        h
+    }
+
+    /// Run `run_modes` for `C4zFixture` with the dynamical matrix a * I.
+    ///
+    /// The frequencies of the three bands are equal, so only symmetry
+    /// tells the sets apart.
+    fn run_c4z_modes(with_time_reversal: bool, random_matrix: &[Cmplx]) -> Option<Modes> {
+        let fixture = C4zFixture::new();
+        let operations = fixture.operations(with_time_reversal);
+        let num_band = 3;
+        let dynamical_matrix: Vec<Cmplx> = identity(num_band)
+            .iter()
+            .map(|&z| cmplx_scale(2.0, z))
+            .collect();
+        run_modes(
+            &operations,
+            &dynamical_matrix,
+            random_matrix,
+            num_band,
+            &TOLERANCES,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn c4z_sets_with_time_reversal() {
+        let modes = run_c4z_modes(true, &fixture_random_matrix(3)).unwrap();
+        let mut dims: Vec<usize> = modes.degenerate_sets.iter().map(|s| s.len()).collect();
+        dims.sort();
+        assert_eq!(dims, vec![1, 2]);
+    }
+
+    #[test]
+    fn c4z_sets_without_time_reversal() {
+        let modes = run_c4z_modes(false, &fixture_random_matrix(3)).unwrap();
+        let dims: Vec<usize> = modes.degenerate_sets.iter().map(|s| s.len()).collect();
+        assert_eq!(dims, vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn c4z_identity_random_matrix_gives_no_modes() {
+        // X of the identity is the identity, whose only eigenspace is the
+        // whole space of the bands, which is reducible.
+        for with_time_reversal in [false, true] {
+            assert!(run_c4z_modes(with_time_reversal, &identity(3)).is_none());
+        }
+    }
+
+    #[test]
+    fn is_irreducible_rejects_reducible_subspace() {
+        // The whole space has n^G_V = 3 and, with time reversal, n_V = 2.
+        let fixture = C4zFixture::new();
+        let whole = identity(3);
+        let bounds = [0, 3];
+        for with_time_reversal in [false, true] {
+            let operations = fixture.operations(with_time_reversal);
+            let characters = get_characters(&operations, 4, &whole, &bounds);
+            assert!(!is_irreducible(
+                &operations,
+                4,
+                &whole,
+                &bounds,
+                &characters,
+                TOLERANCES.irreducibility,
+            ));
+        }
+    }
+
+    #[test]
+    fn is_irreducible_accepts_irreducible_subspaces() {
+        // Without time reversal: x + iy, x - iy and z, each of n^G_V = 1.
+        // With time reversal: {x, y} of n^G_V = 2 and n^A_V = 0, and z.
+        let fixture = C4zFixture::new();
+        let c = std::f64::consts::FRAC_1_SQRT_2;
+        let circular: Vec<Cmplx> = vec![
+            [c, 0.0],
+            [c, 0.0],
+            CMPLX_ZERO,
+            [0.0, c],
+            [0.0, -c],
+            CMPLX_ZERO,
+            CMPLX_ZERO,
+            CMPLX_ZERO,
+            [1.0, 0.0],
+        ];
+        let cartesian = identity(3);
+        for (with_time_reversal, x_vecs, bounds) in [
+            (false, &circular, vec![0, 1, 2, 3]),
+            (true, &cartesian, vec![0, 2, 3]),
+        ] {
+            let operations = fixture.operations(with_time_reversal);
+            let characters = get_characters(&operations, 4, x_vecs, &bounds);
+            assert!(is_irreducible(
+                &operations,
+                4,
+                x_vecs,
+                &bounds,
+                &characters,
+                TOLERANCES.irreducibility,
+            ));
+        }
+    }
+
+    #[test]
+    fn antiunitary_sum_of_c4z_subspaces() {
+        // Gamma_V(S Theta) = V^T R V for the real rotations R, so
+        // n^A_V = sum over S of tr((V^T R V)^2) / 4: 1 for z, 0 for {x, y}
+        // and 1 for the whole space.
+        let fixture = C4zFixture::new();
+        let operations = fixture.operations(true);
+        let cartesian = identity(3);
+        for (columns, expected) in [(vec![2], 1.0), (vec![0, 1], 0.0), (vec![0, 1, 2], 1.0)] {
+            let basis = select_columns(&cartesian, 3, &columns);
+            let n_a = get_antiunitary_sum(&operations, 4, &basis, columns.len());
+            assert!((n_a - expected).abs() < 1e-12, "{columns:?}: {n_a}");
+        }
+    }
+
+    #[test]
+    fn group_by_characters_groups_equal_characters() {
+        let characters = vec![vec![[1.0, 0.0]], vec![[2.0, 0.0]], vec![[1.0, 0.0]]];
+        let irrep_types = group_by_characters(&characters, 1e-5).unwrap();
+        assert_eq!(irrep_types, vec![vec![0, 2], vec![1]]);
+    }
+
+    #[test]
+    fn group_by_characters_rejects_non_transitive_closeness() {
+        // 0 and 1 are close, 1 and 2 are close, 0 and 2 are not, so
+        // subspace 2 is counted in no type.
+        let characters = vec![vec![[0.0, 0.0]], vec![[0.6e-5, 0.0]], vec![[1.2e-5, 0.0]]];
+        assert_eq!(
+            group_by_characters(&characters, 1e-5).unwrap_err(),
+            "Subspaces could not be grouped by their characters within \
+             CHARACTER_TOLERANCE=1e-5"
+        );
+    }
+
+    #[test]
+    fn c4z_degenerate_ids_of_cartesian_basis() {
+        // The given eigenvectors are x, y and z.  x and y are in the set
+        // of two bands, z in its own set.
+        let modes = run_c4z_modes(true, &fixture_random_matrix(3)).unwrap();
+        let num_band = 3;
+        let mut ids = vec![0i64; num_band];
+        get_degenerate_ids_of_eigenvectors(
+            &modes.eigenvectors,
+            &modes.degenerate_sets,
+            &identity(num_band),
+            1e-2,
+            &mut ids,
+        );
+        assert_eq!(ids, vec![0, 0, 2]);
+    }
+}

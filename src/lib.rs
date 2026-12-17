@@ -34,6 +34,7 @@ mod real_to_reciprocal;
 mod recip_rotations;
 mod reciprocal_to_normal;
 mod snf3x3;
+mod symmetry_adapted_modes;
 mod tetrahedron_method;
 mod transform_rotations;
 mod triplet;
@@ -6394,6 +6395,213 @@ fn py_eigvalsh_values_batch<'py>(
     Ok(())
 }
 
+/// Find degenerate sets of bands from the little group of each q-point.
+///
+/// The core of ``get_degenerate_ids_by_symmetry`` in
+/// ``phonopy.phonon.symmetry_adapted_modes``, run in parallel over the
+/// q-points, for q-points whose little group is not trivial.  With n_q
+/// q-points, num_ops space-group operations, num_atom atoms and
+/// num_band = 3 num_atom bands:
+///
+/// - ``degenerate_ids``: int64 ``(n_q, num_band)``, receives the smallest
+///   band index in the degenerate set of each band.
+/// - ``is_irreducible``: bool ``(n_q,)``, receives whether the subspaces of
+///   each q-point were irreducible with ``random_matrix``.  Where it is
+///   false, the row of ``degenerate_ids`` is not written, and the caller
+///   runs the q-point again with the matrix of another seed, as
+///   ``_run_modes`` does.
+/// - ``qpoints``: float64 ``(n_q, 3)``.
+/// - ``dynmats``: complex128 ``(n_q, num_band, num_band)``, C-type dynamical
+///   matrices.
+/// - ``eigvecs``: complex128 ``(n_q, num_band, num_band)``, eigenvectors in
+///   columns whose bands are numbered.
+/// - ``random_matrix``: complex128 ``(num_band, num_band)``, (Y + Y^dagger) / 2
+///   of ``_get_random_hermitian_matrix``.
+/// - ``is_unitary``, ``is_antiunitary``: bool ``(n_q, num_ops)``, from
+///   ``_get_little_group_masks``.
+/// - ``rotations_cartesian``, ``inverse_rotations``: float64
+///   ``(num_ops, 3, 3)``, ``translations``: float64 ``(num_ops, 3)``,
+///   ``permutations``: int64 ``(num_ops, num_atom)``, ``positions``: float64
+///   ``(num_atom, 3)``, from ``_SpaceGroupData``.
+/// - ``subspace_tolerance``, ``character_tolerance``,
+///   ``irreducibility_tolerance``, ``overlap_tolerance``:
+///   ``SUBSPACE_TOLERANCE``, ``CHARACTER_TOLERANCE``,
+///   ``IRREDUCIBILITY_TOLERANCE`` and ``OVERLAP_TOLERANCE``.
+///
+/// RuntimeError is raised when the subspaces of a q-point cannot be grouped
+/// by their characters, as in ``_group_by_characters``.  The message names
+/// the q-point.
+#[pyfunction]
+#[pyo3(name = "degenerate_ids_by_symmetry")]
+#[pyo3(signature = (
+    degenerate_ids, is_irreducible, qpoints, dynmats, eigvecs, random_matrix,
+    is_unitary, is_antiunitary, rotations_cartesian, inverse_rotations,
+    translations, permutations, positions,
+    subspace_tolerance, character_tolerance, irreducibility_tolerance,
+    overlap_tolerance,
+))]
+fn py_degenerate_ids_by_symmetry<'py>(
+    py: Python<'py>,
+    mut degenerate_ids: PyReadwriteArray2<'py, i64>,
+    mut is_irreducible: PyReadwriteArray1<'py, bool>,
+    qpoints: PyReadonlyArray2<'py, f64>,
+    dynmats: PyReadonlyArray3<'py, Complex64>,
+    eigvecs: PyReadonlyArray3<'py, Complex64>,
+    random_matrix: PyReadonlyArray2<'py, Complex64>,
+    is_unitary: PyReadonlyArray2<'py, bool>,
+    is_antiunitary: PyReadonlyArray2<'py, bool>,
+    rotations_cartesian: PyReadonlyArray3<'py, f64>,
+    inverse_rotations: PyReadonlyArray3<'py, f64>,
+    translations: PyReadonlyArray2<'py, f64>,
+    permutations: PyReadonlyArray2<'py, i64>,
+    positions: PyReadonlyArray2<'py, f64>,
+    subspace_tolerance: f64,
+    character_tolerance: f64,
+    irreducibility_tolerance: f64,
+    overlap_tolerance: f64,
+) -> PyResult<()> {
+    let n_q = qpoints.shape()[0];
+    let num_ops = rotations_cartesian.shape()[0];
+    let num_atom = positions.shape()[0];
+    let num_band = 3 * num_atom;
+
+    let shapes: [(&[usize], Vec<usize>, &str); 13] = [
+        (
+            degenerate_ids.shape(),
+            vec![n_q, num_band],
+            "degenerate_ids must have shape (n_q, num_band)",
+        ),
+        (
+            is_irreducible.shape(),
+            vec![n_q],
+            "is_irreducible must have shape (n_q,)",
+        ),
+        (
+            qpoints.shape(),
+            vec![n_q, 3],
+            "qpoints must have shape (n_q, 3)",
+        ),
+        (
+            dynmats.shape(),
+            vec![n_q, num_band, num_band],
+            "dynmats must have shape (n_q, num_band, num_band)",
+        ),
+        (
+            eigvecs.shape(),
+            vec![n_q, num_band, num_band],
+            "eigvecs must have shape (n_q, num_band, num_band)",
+        ),
+        (
+            random_matrix.shape(),
+            vec![num_band, num_band],
+            "random_matrix must have shape (num_band, num_band)",
+        ),
+        (
+            is_unitary.shape(),
+            vec![n_q, num_ops],
+            "is_unitary must have shape (n_q, num_ops)",
+        ),
+        (
+            is_antiunitary.shape(),
+            vec![n_q, num_ops],
+            "is_antiunitary must have shape (n_q, num_ops)",
+        ),
+        (
+            rotations_cartesian.shape(),
+            vec![num_ops, 3, 3],
+            "rotations_cartesian must have shape (num_ops, 3, 3)",
+        ),
+        (
+            inverse_rotations.shape(),
+            vec![num_ops, 3, 3],
+            "inverse_rotations must have shape (num_ops, 3, 3)",
+        ),
+        (
+            translations.shape(),
+            vec![num_ops, 3],
+            "translations must have shape (num_ops, 3)",
+        ),
+        (
+            permutations.shape(),
+            vec![num_ops, num_atom],
+            "permutations must have shape (num_ops, num_atom)",
+        ),
+        (
+            positions.shape(),
+            vec![num_atom, 3],
+            "positions must have shape (num_atom, 3)",
+        ),
+    ];
+    for (shape, expected, message) in shapes {
+        if shape != expected.as_slice() {
+            return Err(PyValueError::new_err(message));
+        }
+    }
+
+    let perms_slice = c_slice(&permutations, "permutations must be C-contiguous")?;
+    if perms_slice.iter().any(|&j| j < 0 || j as usize >= num_atom) {
+        return Err(PyValueError::new_err(
+            "permutations must have values in [0, num_atom)",
+        ));
+    }
+    let perms: Vec<usize> = perms_slice.iter().map(|&j| j as usize).collect();
+
+    let qpoints_slice =
+        group_as_array::<f64, 3>(c_slice(&qpoints, "qpoints must be C-contiguous")?);
+    let dynmats_slice = complex_as_cmplx(c_slice(&dynmats, "dynmats must be C-contiguous")?);
+    let eigvecs_slice = complex_as_cmplx(c_slice(&eigvecs, "eigvecs must be C-contiguous")?);
+    let random_slice = complex_as_cmplx(c_slice(
+        &random_matrix,
+        "random_matrix must be C-contiguous",
+    )?);
+    let unitary_slice = c_slice(&is_unitary, "is_unitary must be C-contiguous")?;
+    let antiunitary_slice = c_slice(&is_antiunitary, "is_antiunitary must be C-contiguous")?;
+    let rots_cart = group_as_array_2d::<f64, 3, 3>(c_slice(
+        &rotations_cartesian,
+        "rotations_cartesian must be C-contiguous",
+    )?);
+    let inv_rots = group_as_array_2d::<f64, 3, 3>(c_slice(
+        &inverse_rotations,
+        "inverse_rotations must be C-contiguous",
+    )?);
+    let trans =
+        group_as_array::<f64, 3>(c_slice(&translations, "translations must be C-contiguous")?);
+    let pos = group_as_array::<f64, 3>(c_slice(&positions, "positions must be C-contiguous")?);
+    let ids_slice = c_slice_mut(&mut degenerate_ids, "degenerate_ids must be C-contiguous")?;
+    let irreducible_slice =
+        c_slice_mut(&mut is_irreducible, "is_irreducible must be C-contiguous")?;
+
+    let data = symmetry_adapted_modes::SpaceGroupData {
+        rotations_cartesian: rots_cart,
+        inverse_rotations: inv_rots,
+        translations: trans,
+        permutations: &perms,
+        positions: pos,
+    };
+    let tolerances = symmetry_adapted_modes::Tolerances {
+        subspace: subspace_tolerance,
+        character: character_tolerance,
+        irreducibility: irreducibility_tolerance,
+        overlap: overlap_tolerance,
+    };
+    py.detach(|| {
+        symmetry_adapted_modes::degenerate_ids_by_symmetry(
+            qpoints_slice,
+            dynmats_slice,
+            eigvecs_slice,
+            random_slice,
+            unitary_slice,
+            antiunitary_slice,
+            &data,
+            &tolerances,
+            num_band,
+            ids_slice,
+            irreducible_slice,
+        )
+    })
+    .map_err(PyRuntimeError::new_err)
+}
+
 #[pymodule(gil_used = false)]
 fn phonors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_snf3x3, m)?)?;
@@ -6439,6 +6647,7 @@ fn phonors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dynamical_matrices_at_qpoints_gonze, m)?)?;
     m.add_function(wrap_pyfunction!(py_eigvalsh_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_eigvalsh_values_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_degenerate_ids_by_symmetry, m)?)?;
     m.add_function(wrap_pyfunction!(py_transform_dynmat_to_fc, m)?)?;
     m.add_function(wrap_pyfunction!(py_derivative_dynmat_at_q, m)?)?;
     m.add_function(wrap_pyfunction!(py_derivative_dynmats_at_qpoints, m)?)?;
