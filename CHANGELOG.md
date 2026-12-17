@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `degenerate_ids_by_symmetry`, the core of
+  `get_degenerate_ids_by_symmetry` in
+  `phonopy.phonon.symmetry_adapted_modes`, which finds the degenerate sets
+  of bands from the little group of q, in parallel over the q-points.
+  Each invariant subspace is checked to be irreducible, and the q-points
+  where one is not are reported in `is_irreducible`, for the caller to run
+  them again with another random matrix.
+
 ## [0.9.0] - 2026-11-21
 
 ### Added

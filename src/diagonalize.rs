@@ -29,7 +29,7 @@ use crate::common::Cmplx;
 /// `num_complex::Complex<f64>` (`repr(C) { re, im }`), layout- and
 /// alignment-identical to `[f64; 2]`, so this is a zero-copy view.
 #[inline]
-fn cmplx_as_c64(s: &[Cmplx]) -> &[c64] {
+pub(crate) fn cmplx_as_c64(s: &[Cmplx]) -> &[c64] {
     // SAFETY: `c64` and `[f64; 2]` have identical size/alignment/layout.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const c64, s.len()) }
 }
@@ -38,7 +38,7 @@ fn cmplx_as_c64(s: &[Cmplx]) -> &[c64] {
 /// matrix.  Allocated once per rayon worker via `for_each_init` so the
 /// faer scratch, eigenvalue diagonal, and eigenvector matrix are not
 /// re-allocated per matrix.
-struct EvdScratch {
+pub(crate) struct EvdScratch {
     mem: MemBuffer,
     /// Eigenvalues (complex storage; imaginary parts are ~0 for a
     /// Hermitian input).
@@ -48,7 +48,7 @@ struct EvdScratch {
 }
 
 impl EvdScratch {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         let req = self_adjoint_evd_scratch::<c64>(
             n,
             ComputeEigenvectors::Yes,
@@ -71,7 +71,13 @@ impl EvdScratch {
 /// gets from `numpy.linalg.eigh` and feeds back into
 /// `reciprocal_to_normal`.  `d` is only read (and only its lower
 /// triangle, as the matrix is Hermitian).
-fn eigsh_one(d: &[Cmplx], n: usize, evals: &mut [f64], evecs: &mut [Cmplx], sc: &mut EvdScratch) {
+pub(crate) fn eigsh_one(
+    d: &[Cmplx],
+    n: usize,
+    evals: &mut [f64],
+    evecs: &mut [Cmplx],
+    sc: &mut EvdScratch,
+) {
     debug_assert_eq!(d.len(), n * n);
     debug_assert_eq!(evals.len(), n);
     debug_assert_eq!(evecs.len(), n * n);
