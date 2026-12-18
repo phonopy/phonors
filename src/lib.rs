@@ -6395,26 +6395,28 @@ fn py_eigvalsh_values_batch<'py>(
     Ok(())
 }
 
-/// Find degenerate sets of bands from the little group of each q-point.
+/// Find phonon modes and their degenerate sets from the little group of q.
 ///
-/// The core of ``get_degenerate_ids_by_symmetry`` in
-/// ``phonopy.phonon.symmetry_adapted_modes``, run in parallel over the
-/// q-points, for q-points whose little group is not trivial.  With n_q
-/// q-points, num_ops space-group operations, num_atom atoms and
-/// num_band = 3 num_atom bands:
+/// The core of ``_run_modes`` with align=False in
+/// ``phonopy.phonon.symmetry_adapted_modes``, for one random matrix, run in
+/// parallel over the q-points, for q-points whose little group is not
+/// trivial.  With n_q q-points, num_ops space-group operations, num_atom
+/// atoms and num_band = 3 num_atom bands:
 ///
+/// - ``eigenvalues``: float64 ``(n_q, num_band)``, receives the eigenvalues
+///   of D_sym of the bands in ascending order.
+/// - ``eigenvectors``: complex128 ``(n_q, num_band, num_band)``, receives the
+///   eigenvectors of the bands in columns.
 /// - ``degenerate_ids``: int64 ``(n_q, num_band)``, receives the smallest
 ///   band index in the degenerate set of each band.
 /// - ``is_irreducible``: bool ``(n_q,)``, receives whether the subspaces of
 ///   each q-point were irreducible with ``random_matrix``.  Where it is
-///   false, the row of ``degenerate_ids`` is not written, and the caller
-///   runs the q-point again with the matrix of another seed, as
-///   ``_run_modes`` does.
+///   false, the rows of ``eigenvalues``, ``eigenvectors`` and
+///   ``degenerate_ids`` are not written, and the caller runs the q-point
+///   again with the matrix of another seed, as ``_run_modes`` does.
 /// - ``qpoints``: float64 ``(n_q, 3)``.
 /// - ``dynmats``: complex128 ``(n_q, num_band, num_band)``, C-type dynamical
 ///   matrices.
-/// - ``eigvecs``: complex128 ``(n_q, num_band, num_band)``, eigenvectors in
-///   columns whose bands are numbered.
 /// - ``random_matrix``: complex128 ``(num_band, num_band)``, (Y + Y^dagger) / 2
 ///   of ``_get_random_hermitian_matrix``.
 /// - ``is_unitary``, ``is_antiunitary``: bool ``(n_q, num_ops)``, from
@@ -6424,29 +6426,28 @@ fn py_eigvalsh_values_batch<'py>(
 ///   ``permutations``: int64 ``(num_ops, num_atom)``, ``positions``: float64
 ///   ``(num_atom, 3)``, from ``_SpaceGroupData``.
 /// - ``subspace_tolerance``, ``character_tolerance``,
-///   ``irreducibility_tolerance``, ``overlap_tolerance``:
-///   ``SUBSPACE_TOLERANCE``, ``CHARACTER_TOLERANCE``,
-///   ``IRREDUCIBILITY_TOLERANCE`` and ``OVERLAP_TOLERANCE``.
+///   ``irreducibility_tolerance``: ``SUBSPACE_TOLERANCE``,
+///   ``CHARACTER_TOLERANCE`` and ``IRREDUCIBILITY_TOLERANCE``.
 ///
 /// RuntimeError is raised when the subspaces of a q-point cannot be grouped
 /// by their characters, as in ``_group_by_characters``.  The message names
 /// the q-point.
 #[pyfunction]
-#[pyo3(name = "degenerate_ids_by_symmetry")]
+#[pyo3(name = "run_symmetry_adapted_modes")]
 #[pyo3(signature = (
-    degenerate_ids, is_irreducible, qpoints, dynmats, eigvecs, random_matrix,
-    is_unitary, is_antiunitary, rotations_cartesian, inverse_rotations,
-    translations, permutations, positions,
+    eigenvalues, eigenvectors, degenerate_ids, is_irreducible, qpoints,
+    dynmats, random_matrix, is_unitary, is_antiunitary, rotations_cartesian,
+    inverse_rotations, translations, permutations, positions,
     subspace_tolerance, character_tolerance, irreducibility_tolerance,
-    overlap_tolerance,
 ))]
-fn py_degenerate_ids_by_symmetry<'py>(
+fn py_run_symmetry_adapted_modes<'py>(
     py: Python<'py>,
+    mut eigenvalues: PyReadwriteArray2<'py, f64>,
+    mut eigenvectors: PyReadwriteArray3<'py, Complex64>,
     mut degenerate_ids: PyReadwriteArray2<'py, i64>,
     mut is_irreducible: PyReadwriteArray1<'py, bool>,
     qpoints: PyReadonlyArray2<'py, f64>,
     dynmats: PyReadonlyArray3<'py, Complex64>,
-    eigvecs: PyReadonlyArray3<'py, Complex64>,
     random_matrix: PyReadonlyArray2<'py, Complex64>,
     is_unitary: PyReadonlyArray2<'py, bool>,
     is_antiunitary: PyReadonlyArray2<'py, bool>,
@@ -6458,14 +6459,23 @@ fn py_degenerate_ids_by_symmetry<'py>(
     subspace_tolerance: f64,
     character_tolerance: f64,
     irreducibility_tolerance: f64,
-    overlap_tolerance: f64,
 ) -> PyResult<()> {
     let n_q = qpoints.shape()[0];
     let num_ops = rotations_cartesian.shape()[0];
     let num_atom = positions.shape()[0];
     let num_band = 3 * num_atom;
 
-    let shapes: [(&[usize], Vec<usize>, &str); 13] = [
+    let shapes: [(&[usize], Vec<usize>, &str); 14] = [
+        (
+            eigenvalues.shape(),
+            vec![n_q, num_band],
+            "eigenvalues must have shape (n_q, num_band)",
+        ),
+        (
+            eigenvectors.shape(),
+            vec![n_q, num_band, num_band],
+            "eigenvectors must have shape (n_q, num_band, num_band)",
+        ),
         (
             degenerate_ids.shape(),
             vec![n_q, num_band],
@@ -6485,11 +6495,6 @@ fn py_degenerate_ids_by_symmetry<'py>(
             dynmats.shape(),
             vec![n_q, num_band, num_band],
             "dynmats must have shape (n_q, num_band, num_band)",
-        ),
-        (
-            eigvecs.shape(),
-            vec![n_q, num_band, num_band],
-            "eigvecs must have shape (n_q, num_band, num_band)",
         ),
         (
             random_matrix.shape(),
@@ -6549,7 +6554,6 @@ fn py_degenerate_ids_by_symmetry<'py>(
     let qpoints_slice =
         group_as_array::<f64, 3>(c_slice(&qpoints, "qpoints must be C-contiguous")?);
     let dynmats_slice = complex_as_cmplx(c_slice(&dynmats, "dynmats must be C-contiguous")?);
-    let eigvecs_slice = complex_as_cmplx(c_slice(&eigvecs, "eigvecs must be C-contiguous")?);
     let random_slice = complex_as_cmplx(c_slice(
         &random_matrix,
         "random_matrix must be C-contiguous",
@@ -6567,6 +6571,11 @@ fn py_degenerate_ids_by_symmetry<'py>(
     let trans =
         group_as_array::<f64, 3>(c_slice(&translations, "translations must be C-contiguous")?);
     let pos = group_as_array::<f64, 3>(c_slice(&positions, "positions must be C-contiguous")?);
+    let vals_slice = c_slice_mut(&mut eigenvalues, "eigenvalues must be C-contiguous")?;
+    let vecs_slice = complex_as_cmplx_mut(c_slice_mut(
+        &mut eigenvectors,
+        "eigenvectors must be C-contiguous",
+    )?);
     let ids_slice = c_slice_mut(&mut degenerate_ids, "degenerate_ids must be C-contiguous")?;
     let irreducible_slice =
         c_slice_mut(&mut is_irreducible, "is_irreducible must be C-contiguous")?;
@@ -6582,19 +6591,19 @@ fn py_degenerate_ids_by_symmetry<'py>(
         subspace: subspace_tolerance,
         character: character_tolerance,
         irreducibility: irreducibility_tolerance,
-        overlap: overlap_tolerance,
     };
     py.detach(|| {
-        symmetry_adapted_modes::degenerate_ids_by_symmetry(
+        symmetry_adapted_modes::run_symmetry_adapted_modes(
             qpoints_slice,
             dynmats_slice,
-            eigvecs_slice,
             random_slice,
             unitary_slice,
             antiunitary_slice,
             &data,
             &tolerances,
             num_band,
+            vals_slice,
+            vecs_slice,
             ids_slice,
             irreducible_slice,
         )
@@ -6647,7 +6656,7 @@ fn phonors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dynamical_matrices_at_qpoints_gonze, m)?)?;
     m.add_function(wrap_pyfunction!(py_eigvalsh_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_eigvalsh_values_batch, m)?)?;
-    m.add_function(wrap_pyfunction!(py_degenerate_ids_by_symmetry, m)?)?;
+    m.add_function(wrap_pyfunction!(py_run_symmetry_adapted_modes, m)?)?;
     m.add_function(wrap_pyfunction!(py_transform_dynmat_to_fc, m)?)?;
     m.add_function(wrap_pyfunction!(py_derivative_dynmat_at_q, m)?)?;
     m.add_function(wrap_pyfunction!(py_derivative_dynmats_at_qpoints, m)?)?;
