@@ -6395,6 +6395,85 @@ fn py_eigvalsh_values_batch<'py>(
     Ok(())
 }
 
+/// Find which operations belong to the little group of each q-point.
+///
+/// Counterpart of ``_get_little_groups_of_qpoints`` in
+/// ``phonopy.phonon.symmetry_adapted_modes``, run in parallel over the
+/// q-points.  S_s belongs to the little group of q when q R_s^-1 - q is an
+/// integer vector, and S_s Theta, with Theta the time reversal, when
+/// -q R_s^-1 - q is.
+///
+/// - ``is_unitary``, ``is_antiunitary``: bool ``(n_q, num_ops)``, receive
+///   whether S_s and S_s Theta belong to the little group of each q-point.
+///   ``is_antiunitary`` is all false when ``with_time_reversal`` is false.
+/// - ``qpoints``: float64 ``(n_q, 3)``.
+/// - ``inverse_rotations``: int64 ``(num_ops, 3, 3)``, R_s^-1 in
+///   crystallographic coordinates.
+/// - ``qpoint_tolerance``: largest distance of each component from the
+///   nearest integer, ``QPOINT_TOLERANCE``.
+#[pyfunction]
+#[pyo3(name = "get_little_groups_of_qpoints")]
+fn py_get_little_groups_of_qpoints<'py>(
+    py: Python<'py>,
+    mut is_unitary: PyReadwriteArray2<'py, bool>,
+    mut is_antiunitary: PyReadwriteArray2<'py, bool>,
+    qpoints: PyReadonlyArray2<'py, f64>,
+    inverse_rotations: PyReadonlyArray3<'py, i64>,
+    with_time_reversal: bool,
+    qpoint_tolerance: f64,
+) -> PyResult<()> {
+    let n_q = qpoints.shape()[0];
+    let num_ops = inverse_rotations.shape()[0];
+    let shapes: [(&[usize], Vec<usize>, &str); 4] = [
+        (
+            is_unitary.shape(),
+            vec![n_q, num_ops],
+            "is_unitary must have shape (n_q, num_ops)",
+        ),
+        (
+            is_antiunitary.shape(),
+            vec![n_q, num_ops],
+            "is_antiunitary must have shape (n_q, num_ops)",
+        ),
+        (
+            qpoints.shape(),
+            vec![n_q, 3],
+            "qpoints must have shape (n_q, 3)",
+        ),
+        (
+            inverse_rotations.shape(),
+            vec![num_ops, 3, 3],
+            "inverse_rotations must have shape (num_ops, 3, 3)",
+        ),
+    ];
+    for (shape, expected, message) in shapes {
+        if shape != expected.as_slice() {
+            return Err(PyValueError::new_err(message));
+        }
+    }
+
+    let qpoints_slice =
+        group_as_array::<f64, 3>(c_slice(&qpoints, "qpoints must be C-contiguous")?);
+    let inv_rots = group_as_array_2d::<i64, 3, 3>(c_slice(
+        &inverse_rotations,
+        "inverse_rotations must be C-contiguous",
+    )?);
+    let unitary_slice = c_slice_mut(&mut is_unitary, "is_unitary must be C-contiguous")?;
+    let antiunitary_slice =
+        c_slice_mut(&mut is_antiunitary, "is_antiunitary must be C-contiguous")?;
+    py.detach(|| {
+        symmetry_adapted_modes::get_little_groups_of_qpoints(
+            qpoints_slice,
+            inv_rots,
+            with_time_reversal,
+            qpoint_tolerance,
+            unitary_slice,
+            antiunitary_slice,
+        )
+    });
+    Ok(())
+}
+
 /// Find phonon modes and their degenerate sets from the little group of q.
 ///
 /// The core of ``_run_modes`` with align=False in
@@ -6420,9 +6499,10 @@ fn py_eigvalsh_values_batch<'py>(
 /// - ``random_matrix``: complex128 ``(num_band, num_band)``, (Y + Y^dagger) / 2
 ///   of ``_get_random_hermitian_matrix``.
 /// - ``is_unitary``, ``is_antiunitary``: bool ``(n_q, num_ops)``, from
-///   ``_get_little_group_masks``.
-/// - ``rotations_cartesian``, ``inverse_rotations``: float64
-///   ``(num_ops, 3, 3)``, ``translations``: float64 ``(num_ops, 3)``,
+///   ``get_little_groups_of_qpoints``.
+/// - ``rotations_cartesian``: float64 ``(num_ops, 3, 3)``,
+///   ``inverse_rotations``: int64 ``(num_ops, 3, 3)``, R^-1 in
+///   crystallographic coordinates, ``translations``: float64 ``(num_ops, 3)``,
 ///   ``permutations``: int64 ``(num_ops, num_atom)``, ``positions``: float64
 ///   ``(num_atom, 3)``, from ``_SpaceGroupData``.
 /// - ``subspace_tolerance``, ``character_tolerance``,
@@ -6452,7 +6532,7 @@ fn py_run_symmetry_adapted_modes<'py>(
     is_unitary: PyReadonlyArray2<'py, bool>,
     is_antiunitary: PyReadonlyArray2<'py, bool>,
     rotations_cartesian: PyReadonlyArray3<'py, f64>,
-    inverse_rotations: PyReadonlyArray3<'py, f64>,
+    inverse_rotations: PyReadonlyArray3<'py, i64>,
     translations: PyReadonlyArray2<'py, f64>,
     permutations: PyReadonlyArray2<'py, i64>,
     positions: PyReadonlyArray2<'py, f64>,
@@ -6564,7 +6644,7 @@ fn py_run_symmetry_adapted_modes<'py>(
         &rotations_cartesian,
         "rotations_cartesian must be C-contiguous",
     )?);
-    let inv_rots = group_as_array_2d::<f64, 3, 3>(c_slice(
+    let inv_rots = group_as_array_2d::<i64, 3, 3>(c_slice(
         &inverse_rotations,
         "inverse_rotations must be C-contiguous",
     )?);
@@ -6656,6 +6736,7 @@ fn phonors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_dynamical_matrices_at_qpoints_gonze, m)?)?;
     m.add_function(wrap_pyfunction!(py_eigvalsh_batch, m)?)?;
     m.add_function(wrap_pyfunction!(py_eigvalsh_values_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(py_get_little_groups_of_qpoints, m)?)?;
     m.add_function(wrap_pyfunction!(py_run_symmetry_adapted_modes, m)?)?;
     m.add_function(wrap_pyfunction!(py_transform_dynmat_to_fc, m)?)?;
     m.add_function(wrap_pyfunction!(py_derivative_dynmat_at_q, m)?)?;

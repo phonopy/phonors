@@ -141,6 +141,15 @@ pub fn matvec_di(a: &MatD, b: Vec3I) -> Vec3D {
     ]
 }
 
+/// Float row vector times integer matrix, `a * b`.
+pub fn vecmat_di(a: Vec3D, b: &MatI) -> Vec3D {
+    [
+        a[0] * b[0][0] as f64 + a[1] * b[1][0] as f64 + a[2] * b[2][0] as f64,
+        a[0] * b[0][1] as f64 + a[1] * b[1][1] as f64 + a[2] * b[2][1] as f64,
+        a[0] * b[0][2] as f64 + a[1] * b[1][2] as f64 + a[2] * b[2][2] as f64,
+    ]
+}
+
 /// Cast each element of an integer matrix to f64.
 pub fn mat_i_to_d(m: &MatI) -> MatD {
     [
