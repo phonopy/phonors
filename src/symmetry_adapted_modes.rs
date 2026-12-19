@@ -18,6 +18,10 @@
 //!   runs it for the q-points in parallel, while `_run_modes` runs all the
 //!   q-points together stage by stage.
 //!
+//! `get_little_groups_of_qpoints` is separate from them.  It finds the
+//! operations of the little group of each q-point, which the caller gives
+//! to `run_symmetry_adapted_modes`.
+//!
 //! The equations and symbols are those of `doc/phonon-irreps.md` and
 //! `doc/symmetry-adapted-modes.md` of phonopy:
 //!
@@ -49,7 +53,7 @@ use faer::{c64, Accum, Par};
 use rayon::prelude::*;
 
 use crate::common::{
-    cmplx_add, cmplx_conj, cmplx_mul, cmplx_scale, Cmplx, MatD, Vec3D, CMPLX_ZERO,
+    cmplx_add, cmplx_conj, cmplx_mul, cmplx_scale, vecmat_di, Cmplx, MatD, MatI, Vec3D, CMPLX_ZERO,
 };
 use crate::diagonalize::{cmplx_as_c64, eigsh_one, EvdScratch};
 
@@ -61,8 +65,8 @@ use crate::diagonalize::{cmplx_as_c64, eigsh_one, EvdScratch};
 pub struct SpaceGroupData<'a> {
     /// R_cart, rotation matrices in Cartesian coordinates.
     pub rotations_cartesian: &'a [MatD],
-    /// R^-1 in crystallographic coordinates.
-    pub inverse_rotations: &'a [MatD],
+    /// R^-1 in crystallographic coordinates, integer matrices.
+    pub inverse_rotations: &'a [MatI],
     /// t in crystallographic coordinates.
     pub translations: &'a [Vec3D],
     /// `permutations[s * num_atom + j']` is the atom j to which operation s
@@ -190,12 +194,52 @@ impl LittleGroupOperation<'_> {
     }
 }
 
+/// Write which operations belong to the little group of each q-point.
+///
+/// Counterpart of `_get_little_groups_of_qpoints`, parallel over the
+/// q-points.  S_s belongs to the little group of q when q R_s^-1 - q is an
+/// integer vector, and S_s Theta when -q R_s^-1 - q is, where each component
+/// is taken as an integer when it is within `qpoint_tolerance` of the
+/// nearest one.  With nq q-points and num_ops operations:
+///
+/// - `qpoints`: `(nq, 3)`.
+/// - `inverse_rotations`: R_s^-1 in crystallographic coordinates, integer
+///   matrices, `(num_ops, 3, 3)`.
+/// - `is_unitary`, `is_antiunitary`: `(nq, num_ops)`, receive whether S_s
+///   and S_s Theta belong to the little group of each q-point.  Without
+///   time reversal, `is_antiunitary` is all false.
+pub fn get_little_groups_of_qpoints(
+    qpoints: &[Vec3D],
+    inverse_rotations: &[MatI],
+    with_time_reversal: bool,
+    qpoint_tolerance: f64,
+    is_unitary: &mut [bool],
+    is_antiunitary: &mut [bool],
+) {
+    let num_ops = inverse_rotations.len();
+    if num_ops == 0 {
+        return;
+    }
+    let is_integer = |x: f64| (x - x.round()).abs() <= qpoint_tolerance;
+    is_unitary
+        .par_chunks_mut(num_ops)
+        .zip(is_antiunitary.par_chunks_mut(num_ops))
+        .zip(qpoints)
+        .for_each(|((unitary, antiunitary), q)| {
+            for (s, inv_rot) in inverse_rotations.iter().enumerate() {
+                let q_dst = vecmat_di(*q, inv_rot);
+                unitary[s] = (0..3).all(|a| is_integer(q_dst[a] - q[a]));
+                antiunitary[s] = with_time_reversal && (0..3).all(|a| is_integer(-q_dst[a] - q[a]));
+            }
+        });
+}
+
 /// Return the operations of the little group of q, unitary ones first.
 ///
 /// Counterpart of `_get_little_group_operations`.  `is_unitary` and
-/// `is_antiunitary` are the rows of `_get_little_group_masks` for `qpoint`,
-/// of length num_ops.  Within each part, the operations are in the order of
-/// `data`.  In the loop, sign is +1 for S and -1 for S Theta, and
+/// `is_antiunitary` are the rows of `get_little_groups_of_qpoints` for
+/// `qpoint`, of length num_ops.  Within each part, the operations are in the
+/// order of `data`.  In the loop, sign is +1 for S and -1 for S Theta, and
 /// q_dst = sign q R^-1 = q + G, so that
 ///
 /// ```text
@@ -213,14 +257,7 @@ fn get_little_group_operations<'a>(
     let mut operations = Vec::new();
     for (sign, members, antiunitary) in [(1.0, is_unitary, false), (-1.0, is_antiunitary, true)] {
         for (s, _) in members.iter().enumerate().filter(|(_, &member)| member) {
-            let inv_rot = &data.inverse_rotations[s];
-            let mut q_dst = [0.0; 3];
-            for b in 0..3 {
-                for a in 0..3 {
-                    q_dst[b] += qpoint[a] * inv_rot[a][b];
-                }
-                q_dst[b] *= sign;
-            }
+            let q_dst = vecmat_di(*qpoint, &data.inverse_rotations[s]).map(|x| sign * x);
             let permutation = &data.permutations[s * num_atom..(s + 1) * num_atom];
             let translation = &data.translations[s];
             let q_dot_t: f64 = (0..3).map(|a| q_dst[a] * translation[a]).sum();
@@ -694,7 +731,7 @@ fn run_modes(
 /// `dynamical_matrix` and `eigenvectors` are `(num_band, num_band)`,
 /// `random_matrix` is that of `_get_random_hermitian_matrix`, and
 /// `is_unitary` and `is_antiunitary` are the rows of
-/// `_get_little_group_masks` for `qpoint`.  Returns whether the subspaces
+/// `get_little_groups_of_qpoints` for `qpoint`.  Returns whether the subspaces
 /// were irreducible; when they were not, nothing is written.  The error is
 /// that of `group_by_characters` with `qpoint` appended.
 fn run_modes_at_qpoint(
@@ -846,6 +883,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::{mat_i_to_d, transpose_i};
 
     /// Deterministic complex values for tests, without an RNG dependency.
     fn fixture_values(len: usize, seed: usize) -> Vec<Cmplx> {
@@ -980,7 +1018,7 @@ mod tests {
     /// into one irreducible subspace of two bands, and z is one of its own.
     struct C4zFixture {
         rotations: Vec<MatD>,
-        inverse_rotations: Vec<MatD>,
+        inverse_rotations: Vec<MatI>,
         translations: Vec<Vec3D>,
         permutations: Vec<usize>,
         positions: Vec<Vec3D>,
@@ -988,28 +1026,16 @@ mod tests {
 
     impl C4zFixture {
         fn new() -> Self {
-            let rotations: Vec<MatD> = vec![
-                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-                [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
-                [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            let rotations: [MatI; 4] = [
+                [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+                [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+                [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
             ];
-            // Inverse of an orthogonal matrix is its transpose
-            let inverse_rotations: Vec<MatD> = rotations
-                .iter()
-                .map(|r| {
-                    let mut t = [[0.0; 3]; 3];
-                    for a in 0..3 {
-                        for b in 0..3 {
-                            t[a][b] = r[b][a];
-                        }
-                    }
-                    t
-                })
-                .collect();
             Self {
-                rotations,
-                inverse_rotations,
+                rotations: rotations.iter().map(mat_i_to_d).collect(),
+                // Inverse of an orthogonal matrix is its transpose
+                inverse_rotations: rotations.iter().map(transpose_i).collect(),
                 translations: vec![[0.0; 3]; 4],
                 permutations: vec![0; 4],
                 positions: vec![[0.0; 3]],
@@ -1034,6 +1060,109 @@ mod tests {
                 &[true; 4],
                 &[with_time_reversal; 4],
             )
+        }
+    }
+
+    /// Run `get_little_groups_of_qpoints` for one q-point.
+    ///
+    /// The outputs are filled beforehand with the opposite values in turn,
+    /// so that an element that is not written is found.
+    fn little_group(
+        qpoint: Vec3D,
+        inverse_rotations: &[MatI],
+        with_time_reversal: bool,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let num_ops = inverse_rotations.len();
+        let [from_false, from_true] = [false, true].map(|initial| {
+            let mut is_unitary = vec![initial; num_ops];
+            let mut is_antiunitary = vec![initial; num_ops];
+            get_little_groups_of_qpoints(
+                &[qpoint],
+                inverse_rotations,
+                with_time_reversal,
+                1e-5,
+                &mut is_unitary,
+                &mut is_antiunitary,
+            );
+            (is_unitary, is_antiunitary)
+        });
+        assert_eq!(from_false, from_true);
+        from_false
+    }
+
+    #[test]
+    fn little_groups_of_c4z() {
+        // Operations E, C4z, C2z, C4z^3
+        let fixture = C4zFixture::new();
+        let all = [true; 4];
+        let none = [false; 4];
+        let e = [true, false, false, false];
+        let c2 = [false, false, true, false];
+        let e_c2 = [true, false, true, false];
+        for (qpoint, unitary, antiunitary) in [
+            ([0.0, 0.0, 0.0], all, all),
+            ([0.5, 0.5, 0.0], all, all),
+            ([0.5, 0.0, 0.0], e_c2, e_c2),
+            ([0.0, 0.0, 0.3], all, none),
+            ([0.1, 0.2, 0.0], e, c2),
+            ([0.1, 0.2, 0.5], e, c2),
+            ([0.1, 0.2, 0.3], e, none),
+            // -2 q_x is apart from -1 by 0.8e-5 and by 1.2e-5
+            ([0.5 + 0.4e-5, 0.0, 0.0], e_c2, e_c2),
+            ([0.5 + 0.6e-5, 0.0, 0.0], e, c2),
+        ] {
+            let result = little_group(qpoint, &fixture.inverse_rotations, true);
+            assert_eq!(
+                result,
+                (unitary.to_vec(), antiunitary.to_vec()),
+                "{qpoint:?}"
+            );
+            let result = little_group(qpoint, &fixture.inverse_rotations, false);
+            assert_eq!(result, (unitary.to_vec(), none.to_vec()), "{qpoint:?}");
+        }
+    }
+
+    #[test]
+    fn little_groups_take_q_as_row_vector() {
+        // q R^-1 = (q_x, q_x - q_y, q_z) is q for q_x = 2 q_y, while
+        // R^-1 q = (q_x + q_y, -q_y, q_z) is not.
+        let inverse_rotations = [[[1, 1, 0], [0, -1, 0], [0, 0, 1]]];
+        let result = little_group([0.2, 0.1, 0.3], &inverse_rotations, true);
+        assert_eq!(result, (vec![true], vec![false]));
+    }
+
+    #[test]
+    fn little_groups_of_many_qpoints_are_in_their_rows() {
+        let fixture = C4zFixture::new();
+        let qpoints: Vec<Vec3D> = (0..1000)
+            .map(|i| {
+                [
+                    (i % 4) as f64 / 4.0,
+                    (i % 6) as f64 / 6.0,
+                    (i % 5) as f64 / 10.0,
+                ]
+            })
+            .collect();
+        let mut is_unitary = vec![false; qpoints.len() * 4];
+        let mut is_antiunitary = vec![false; qpoints.len() * 4];
+        get_little_groups_of_qpoints(
+            &qpoints,
+            &fixture.inverse_rotations,
+            true,
+            1e-5,
+            &mut is_unitary,
+            &mut is_antiunitary,
+        );
+        for (i, &qpoint) in qpoints.iter().enumerate() {
+            let row = i * 4..(i + 1) * 4;
+            let result = (
+                is_unitary[row.clone()].to_vec(),
+                is_antiunitary[row].to_vec(),
+            );
+            assert_eq!(
+                result,
+                little_group(qpoint, &fixture.inverse_rotations, true)
+            );
         }
     }
 

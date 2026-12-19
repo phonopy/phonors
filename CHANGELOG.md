@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked to be irreducible, and the q-points where one is not are
   reported in `is_irreducible`, for the caller to run them again with
   another random matrix.
+- `get_little_groups_of_qpoints`, which finds the operations of the space
+  group that belong to the little group of each q-point, with and without
+  time reversal, in parallel over the q-points.  It is the Rust version of
+  `_get_little_groups_of_qpoints` in
+  `phonopy.phonon.symmetry_adapted_modes`.
 
 ## [0.9.0] - 2026-11-21
 
