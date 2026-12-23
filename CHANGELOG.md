@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-23
+
 ### Added
 - `run_symmetry_adapted_modes`, the core of
   `diagonalize_dynamical_matrices_by_symmetry` in
@@ -156,7 +158,8 @@ Initial public release.  Provides the Rust kernel set used by
 `abi3-py310` wheels for Linux x86_64 / aarch64, macOS x86_64 /
 arm64, and Windows x86_64.
 
-[Unreleased]: https://github.com/phonopy/phonors/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/phonopy/phonors/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/phonopy/phonors/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/phonopy/phonors/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/phonopy/phonors/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/phonopy/phonors/compare/v0.6.0...v0.7.0
