@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use rayon::prelude::*;
 
-use crate::common::{matvec_dd, matvec_di, Cmplx, MatD, Vec3D, Vec3I};
+use crate::common::{det_d, inverse_d, matvec_dd, matvec_di, Cmplx, MatD, Vec3D, Vec3I};
 
 /// Build the dynamical matrix at a single q-point.
 ///
@@ -249,9 +249,13 @@ fn dd_at_g(
 
 /// Build the dipole-dipole reciprocal sum into the
 /// [i, alpha, j, beta] (real, imag) flat buffer.  Mirrors `get_dd`
-/// in `c/dynmat.c`.  When `q_direction_cart` is `None` and
-/// `q_cart` is at G=0, the K=0 term contributes zero (used for
-/// the q0 path here); otherwise the q-direction limit is used.
+/// in `c/dynmat.c`.
+///
+/// The term with K = q + G = 0 is looked for at every G, so `q_cart`
+/// may be any q-point, inside or outside the first Brillouin zone.
+/// This term contributes zero when `q_direction_cart` is `None` (used
+/// for the q0 path here); otherwise it is the limit along the
+/// q-direction.
 #[allow(clippy::too_many_arguments)]
 fn get_dd(
     dd_part: &mut [Cmplx],
@@ -265,20 +269,6 @@ fn get_dd(
 ) {
     let l2 = 4.0 * lambda * lambda;
     let mut kk: Vec<MatD> = vec![[[0.0; 3]; 3]; g_list.len()];
-    // PRECONDITION: `q_cart` is the cartesian image of a q-point inside
-    // the first Brillouin zone.  Under that assumption the
-    // `K = G + q_cart ≈ 0` special case can only fire when both
-    // q_cart is at Gamma and G = 0 (any non-zero G has cartesian norm
-    // well above the tolerance, and q_cart cannot sit on a non-zero
-    // reciprocal lattice vector while being inside the first BZ).
-    // We therefore hoist the q-at-Gamma check, skipping the per-G
-    // norm computation and branch on the common (q != Gamma) path.
-    //
-    // If a caller ever feeds a q outside the first BZ that happens to
-    // satisfy q + G = 0 for some G in `g_list`, the non-Gamma branch
-    // below will divide by zero (`dpart = 0`).  Phonopy does not
-    // strictly enforce the first-BZ precondition today; phono3py does.
-    // Revisit this when the precondition is broken in practice.
     for (g, kk_g) in g_list.iter().zip(kk.iter_mut()) {
         let q_k = [g[0] + q_cart[0], g[1] + q_cart[1], g[2] + q_cart[2]];
         let norm = q_k[0] * q_k[0] + q_k[1] * q_k[1] + q_k[2] * q_k[2];
@@ -668,9 +658,111 @@ pub struct WangNacParams<'a> {
     pub nac_factor: f64,
 }
 
+/// Selection of the reciprocal lattice vectors G inside an ellipsoid.
+///
+/// With B(Q) = Q.eps.Q, the vectors that satisfy B(q + G) < `cutoff`
+/// are selected for each q-point.  The exponential function
+/// exp(-B(q + G) / (4 lambda^2)) of the dipole-dipole sum has the same
+/// value at all the points on the surface of the ellipsoid.  The wave
+/// vectors do not include the factor 2 pi.  Since the condition depends
+/// only on q + G, the same wave vectors q + G are selected at q and at
+/// q + G0 for a reciprocal lattice vector G0.
+#[derive(Debug, Clone, Copy)]
+pub struct GVectorEllipsoid {
+    lattice: MatD,
+    reciprocal_lattice: MatD,
+    dielectric: MatD,
+    cutoff: f64,
+    half_widths: Vec3D,
+}
+
+/// Value of the exponential function of the dipole-dipole sum on the
+/// surface of the ellipsoid.  It is about the relative rounding error of
+/// f64, so that the omitted terms do not change the sum.
+const DAMPING_AT_SURFACE: f64 = 1e-16;
+
+impl GVectorEllipsoid {
+    /// Ellipsoid outside which the exponential function of the
+    /// dipole-dipole sum with `lambda` is `DAMPING_AT_SURFACE` or
+    /// smaller.
+    ///
+    /// `reciprocal_lattice` has the basis vectors b_k in columns.
+    /// Returns `None` when `lambda` is zero or not finite, when the
+    /// symmetric part of `dielectric` is not positive definite, or when
+    /// `reciprocal_lattice` is singular.
+    pub fn new(reciprocal_lattice: &MatD, dielectric: &MatD, lambda: f64) -> Option<Self> {
+        let cutoff = -4.0 * lambda * lambda * DAMPING_AT_SURFACE.ln();
+        Self::with_cutoff(reciprocal_lattice, dielectric, cutoff)
+    }
+
+    /// Ellipsoid B(Q) < `cutoff`.  Returns `None` when `cutoff` is not
+    /// positive and finite, and in the other cases of `new`.
+    ///
+    /// In the reduced coordinates x_k = q_k + g_k, B(Q) is x.M.x, where
+    /// M_kl = b_k.eps.b_l with the symmetric part of eps.  The points
+    /// with x.M.x < cutoff are in the range
+    /// |x_k| < sqrt(cutoff * (M^-1)_kk), which is `half_widths`.  Here
+    /// (M^-1)_kk = a_k.eps^-1.a_k for the basis vectors a_k of the
+    /// primitive cell.
+    fn with_cutoff(reciprocal_lattice: &MatD, dielectric: &MatD, cutoff: f64) -> Option<Self> {
+        let mut metric = [[0.0f64; 3]; 3];
+        for (k, row) in metric.iter_mut().enumerate() {
+            for (l, elem) in row.iter_mut().enumerate() {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let eps = (dielectric[i][j] + dielectric[j][i]) * 0.5;
+                        *elem += reciprocal_lattice[i][k] * eps * reciprocal_lattice[j][l];
+                    }
+                }
+            }
+        }
+        let cofactor = |k: usize| {
+            let (l, m) = ((k + 1) % 3, (k + 2) % 3);
+            metric[l][l] * metric[m][m] - metric[l][m] * metric[m][l]
+        };
+        let det = det_d(&metric);
+        let is_positive_definite = metric[0][0] > 0.0 && cofactor(2) > 0.0 && det > 0.0;
+        if !(is_positive_definite && cutoff > 0.0 && cutoff.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            lattice: inverse_d(reciprocal_lattice)?,
+            reciprocal_lattice: *reciprocal_lattice,
+            dielectric: *dielectric,
+            cutoff,
+            half_widths: [0, 1, 2].map(|k| (cutoff * cofactor(k) / det).sqrt()),
+        })
+    }
+
+    /// Cartesian vectors G selected at the cartesian `q_cart`, which may
+    /// be outside the first Brillouin zone.
+    pub fn g_vectors(&self, q_cart: Vec3D) -> Vec<Vec3D> {
+        let q = matvec_dd(&self.lattice, q_cart);
+        let range = |k: usize| {
+            let first = (-self.half_widths[k] - q[k]).ceil() as i64;
+            let last = (self.half_widths[k] - q[k]).floor() as i64;
+            first..=last
+        };
+        let mut g_vectors = Vec::new();
+        for g0 in range(0) {
+            for g1 in range(1) {
+                for g2 in range(2) {
+                    let g = matvec_di(&self.reciprocal_lattice, [g0, g1, g2]);
+                    let q_k = [g[0] + q_cart[0], g[1] + q_cart[1], g[2] + q_cart[2]];
+                    if dielectric_part(q_k, &self.dielectric) < self.cutoff {
+                        g_vectors.push(g);
+                    }
+                }
+            }
+        }
+        g_vectors
+    }
+}
+
 /// Gonze-Lee inputs shared across q-points.  `pos` is the primitive
 /// cell positions in cartesian coordinates, matching the convention
-/// used in `get_recip_dipole_dipole`.
+/// used in `get_recip_dipole_dipole`.  `dd_q0` must be calculated
+/// with the vectors that `ellipsoid` selects at q = 0.
 pub struct GonzeNacParams<'a> {
     pub born: &'a [[[f64; 3]; 3]],
     pub dielectric: MatD,
@@ -679,7 +771,7 @@ pub struct GonzeNacParams<'a> {
     pub nac_factor: f64,
     pub pos: &'a [Vec3D],
     pub dd_q0: &'a [Cmplx],
-    pub g_list: &'a [Vec3D],
+    pub ellipsoid: GVectorEllipsoid,
     pub lambda: f64,
 }
 
@@ -837,7 +929,7 @@ fn build_dm_with_gonze_nac_at_q(
     get_recip_dipole_dipole(
         &mut dd,
         gonze.dd_q0,
-        gonze.g_list,
+        &gonze.ellipsoid.g_vectors(q_cart),
         num_patom,
         q_cart,
         q_dir_cart,
@@ -1297,6 +1389,281 @@ mod tests {
                 assert!((dm[adrs][0] - fc[k * 3 + l] / mass[0]).abs() < 1e-12);
                 assert!(dm[adrs][1].abs() < 1e-12);
             }
+        }
+    }
+
+    /// Reciprocal basis vectors in columns of an oblique lattice.
+    const RECLAT: MatD = [[0.5, 0.1, -0.05], [-0.125, 0.25, 0.02], [0.03, 0.0, 0.2]];
+    const DIELECTRIC: MatD = [[2.5, 0.2, -0.1], [0.2, 3.0, 0.05], [-0.1, 0.05, 2.0]];
+    const BORN: [[[f64; 3]; 3]; 2] = [
+        [[1.0, 0.2, 0.0], [0.1, 1.5, -0.1], [0.0, -0.3, 0.8]],
+        [[-1.1, -0.2, 0.3], [-0.2, -1.4, 0.1], [0.05, 0.1, -0.8]],
+    ];
+    const POS: [Vec3D; 2] = [[0.1, 0.2, 0.3], [1.3, 2.1, 2.6]];
+    const MASS: [f64; 2] = [1.5, 3.0];
+    const LAMBDA: f64 = 0.5;
+
+    #[test]
+    fn ellipsoid_selects_same_vectors_as_brute_force() {
+        // The lattices are nearly orthogonal and strongly oblique.  The
+        // dielectric constants are nearly isotropic, strongly
+        // anisotropic along oblique axes, and not symmetric.
+        let lattices = [
+            RECLAT,
+            [[0.3, 0.27, 0.25], [0.0, 0.12, 0.1], [0.0, 0.0, 0.11]],
+        ];
+        let dielectrics = [
+            DIELECTRIC,
+            [[6.0, 2.0, 0.5], [2.0, 1.5, 0.2], [0.5, 0.2, 0.9]],
+            [[3.0, 1.5, 0.0], [-0.5, 2.0, 0.4], [0.2, -0.4, 4.0]],
+        ];
+        let qpoints = [
+            [0.0, 0.0, 0.0],
+            [0.13, -0.42, 0.37],
+            [3.2, -2.7, 1.45],
+            [-4.0, 1.0, 2.0],
+        ];
+        let cutoff = 2.0;
+        let box_radius = 25i64;
+        for reclat in &lattices {
+            for dielectric in &dielectrics {
+                let ellipsoid = GVectorEllipsoid::with_cutoff(reclat, dielectric, cutoff).unwrap();
+                for q in qpoints {
+                    let mut expected = Vec::new();
+                    let mut largest = 0;
+                    for g0 in -box_radius..=box_radius {
+                        for g1 in -box_radius..=box_radius {
+                            for g2 in -box_radius..=box_radius {
+                                let x = [q[0] + g0 as f64, q[1] + g1 as f64, q[2] + g2 as f64];
+                                if dielectric_part(matvec_dd(reclat, x), dielectric) < cutoff {
+                                    expected.push(matvec_di(reclat, [g0, g1, g2]));
+                                    largest = largest.max(g0.abs()).max(g1.abs()).max(g2.abs());
+                                }
+                            }
+                        }
+                    }
+                    // The box of the brute force must contain the ellipsoid.
+                    assert!(largest < box_radius);
+                    assert!(expected.len() > 20);
+                    assert_eq!(ellipsoid.g_vectors(matvec_dd(reclat, q)), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsoid_rejects_invalid_input() {
+        assert!(GVectorEllipsoid::with_cutoff(&RECLAT, &DIELECTRIC, 1.0).is_some());
+        for cutoff in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert!(GVectorEllipsoid::with_cutoff(&RECLAT, &DIELECTRIC, cutoff).is_none());
+        }
+        for axis in 0..3 {
+            let mut dielectric = DIELECTRIC;
+            dielectric[axis][axis] *= -1.0;
+            assert!(GVectorEllipsoid::with_cutoff(&RECLAT, &dielectric, 1.0).is_none());
+        }
+        let singular = [[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert!(GVectorEllipsoid::with_cutoff(&singular, &DIELECTRIC, 1.0).is_none());
+    }
+
+    #[test]
+    fn ellipsoid_of_lambda_contains_terms_that_are_not_negligible() {
+        let ellipsoid = GVectorEllipsoid::new(&RECLAT, &DIELECTRIC, 0.1).unwrap();
+        let q_cart = matvec_dd(&RECLAT, [0.6, -0.2, 0.3]);
+        let mut expected = Vec::new();
+        for g0 in -20..=20 {
+            for g1 in -20..=20 {
+                for g2 in -20..=20 {
+                    let g = matvec_di(&RECLAT, [g0, g1, g2]);
+                    let q_k = [0, 1, 2].map(|i| q_cart[i] + g[i]);
+                    let damp = (-dielectric_part(q_k, &DIELECTRIC) / (4.0 * 0.1 * 0.1)).exp();
+                    if damp > 1e-16 {
+                        assert!(g0.abs().max(g1.abs()).max(g2.abs()) < 20);
+                        expected.push(g);
+                    }
+                }
+            }
+        }
+        assert!(expected.len() > 20);
+        assert_eq!(ellipsoid.g_vectors(q_cart), expected);
+        for lambda in [0.0, f64::INFINITY, f64::NAN] {
+            assert!(GVectorEllipsoid::new(&RECLAT, &DIELECTRIC, lambda).is_none());
+        }
+    }
+
+    /// Grid addresses are divided by 4 to give the q-points.
+    const QD_INV: MatD = [[0.25, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 0.25]];
+    const NAC_FACTOR: f64 = 0.7;
+
+    fn test_ellipsoid() -> GVectorEllipsoid {
+        // The exponential function at the surface of the ellipsoid is
+        // exp(-1.5), so that a wrong selection of a vector is seen.
+        GVectorEllipsoid::with_cutoff(&RECLAT, &DIELECTRIC, 1.5).unwrap()
+    }
+
+    fn dd_q0_of(g_list: &[Vec3D]) -> Vec<Cmplx> {
+        let mut dd_q0 = vec![[0.0; 2]; 18];
+        get_recip_dipole_dipole_q0(&mut dd_q0, g_list, 2, &BORN, &DIELECTRIC, &POS, LAMBDA);
+        dd_q0
+    }
+
+    /// Dipole-dipole parts of the dynamical matrices from the function
+    /// for q-points and that for grid points.  The force constants are
+    /// zero.
+    fn dynmats_of_batches(addresses: &[Vec3I]) -> [Vec<Cmplx>; 2] {
+        let ellipsoid = test_ellipsoid();
+        let dd_q0 = dd_q0_of(&ellipsoid.g_vectors([0.0; 3]));
+        let gonze = GonzeNacParams {
+            born: &BORN,
+            dielectric: DIELECTRIC,
+            reciprocal_lattice: RECLAT,
+            q_direction: None,
+            nac_factor: NAC_FACTOR,
+            pos: &POS,
+            dd_q0: &dd_q0,
+            ellipsoid,
+            lambda: LAMBDA,
+        };
+        let fc = vec![0.0; 36];
+        let svecs = [[0.0; 3]];
+        let multi = [[1, 0]; 4];
+        let atom_map = [0, 1];
+        let qpoints: Vec<Vec3D> = addresses.iter().map(|&a| matvec_di(&QD_INV, a)).collect();
+        let grid_points: Vec<i64> = (0..addresses.len() as i64).collect();
+
+        let mut at_qpoints = vec![[0.0; 2]; addresses.len() * 36];
+        dynamical_matrices_at_qpoints_gonze(
+            &mut at_qpoints,
+            &qpoints,
+            &fc,
+            &svecs,
+            &multi,
+            &MASS,
+            &atom_map,
+            &atom_map,
+            2,
+            2,
+            &gonze,
+            true,
+        );
+        let mut at_gridpoints = vec![[0.0; 2]; addresses.len() * 36];
+        dynamical_matrices_at_gridpoints_gonze(
+            &mut at_gridpoints,
+            &grid_points,
+            addresses,
+            &QD_INV,
+            &fc,
+            &svecs,
+            &multi,
+            &MASS,
+            &atom_map,
+            &atom_map,
+            2,
+            2,
+            &gonze,
+        );
+        [at_qpoints, at_gridpoints]
+    }
+
+    /// The same matrices from the function for one q-point with the
+    /// vectors G given by `g_vectors_at` for the cartesian q.
+    fn dynmats_of_single_q(
+        addresses: &[Vec3I],
+        g_vectors_at: impl Fn(Vec3D) -> Vec<Vec3D>,
+    ) -> Vec<Cmplx> {
+        let dd_q0 = dd_q0_of(&g_vectors_at([0.0; 3]));
+        let mut dynmats = vec![[0.0; 2]; addresses.len() * 36];
+        for (dynmat, &address) in dynmats.chunks_mut(36).zip(addresses) {
+            let q_cart = matvec_dd(&RECLAT, matvec_di(&QD_INV, address));
+            get_recip_dipole_dipole(
+                dynmat,
+                &dd_q0,
+                &g_vectors_at(q_cart),
+                2,
+                q_cart,
+                None,
+                &BORN,
+                &DIELECTRIC,
+                &POS,
+                NAC_FACTOR,
+                LAMBDA,
+            );
+            for (adrs, elem) in dynmat.iter_mut().enumerate() {
+                let mass_sqrt = (MASS[adrs / 18] * MASS[adrs % 6 / 3]).sqrt();
+                *elem = [elem[0] / mass_sqrt, elem[1] / mass_sqrt];
+            }
+        }
+        dynmats
+    }
+
+    fn max_difference(a: &[Cmplx], b: &[Cmplx]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()))
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn dipole_dipole_is_periodic_with_ellipsoid_only() {
+        let address = [1, -1, 2];
+        let shifts = [[1, 0, 0], [0, -1, 1], [2, 1, -3]];
+        let mut addresses = vec![address];
+        for shift in shifts {
+            addresses.push([0, 1, 2].map(|k| address[k] + 4 * shift[k]));
+        }
+        // Largest violation of
+        // D(q + G0) = exp(-2 pi i G0.(r_j - r_j')) D(q).
+        let shift_error = |dynmats: &[Cmplx]| {
+            let (at_q, at_shifted) = dynmats.split_at(36);
+            let mut error = 0.0f64;
+            for (shift, actual) in shifts.iter().zip(at_shifted.chunks(36)) {
+                let g0 = matvec_di(&RECLAT, *shift);
+                let mut expected = at_q.to_vec();
+                for (adrs, elem) in expected.iter_mut().enumerate() {
+                    let (i, j) = (adrs / 18, adrs % 6 / 3);
+                    let phase: f64 = (0..3).map(|k| g0[k] * (POS[i][k] - POS[j][k])).sum();
+                    let (sin, cos) = (-2.0 * PI * phase).sin_cos();
+                    *elem = [elem[0] * cos - elem[1] * sin, elem[0] * sin + elem[1] * cos];
+                }
+                error = error.max(max_difference(actual, &expected));
+            }
+            error
+        };
+
+        for dynmats in dynmats_of_batches(&addresses) {
+            let error = shift_error(&dynmats);
+            assert!(error < 1e-12, "error={error}");
+        }
+        // The vectors selected at q = 0 used at all the q-points.
+        let fixed_list = test_ellipsoid().g_vectors([0.0; 3]);
+        let error = shift_error(&dynmats_of_single_q(&addresses, |_| fixed_list.clone()));
+        assert!(error > 1e-2, "error={error}");
+    }
+
+    #[test]
+    fn gonze_batches_match_single_q_kernel() {
+        let addresses = [[0, 0, 0], [1, -1, 2], [5, -9, 2]];
+        let ellipsoid = test_ellipsoid();
+        let expected = dynmats_of_single_q(&addresses, |q_cart| ellipsoid.g_vectors(q_cart));
+        for (dynmat, _) in expected.chunks(36).zip(addresses) {
+            assert!(max_difference(dynmat, &[[0.0; 2]; 36]) > 1e-2);
+        }
+        for actual in dynmats_of_batches(&addresses) {
+            assert!(max_difference(&actual, &expected) < 1e-14);
+        }
+    }
+
+    #[test]
+    fn q_on_nonzero_reciprocal_lattice_vector_gives_finite_sum() {
+        // q + G = 0 is reached at G = -b_1.
+        let address = [4, 0, 0];
+        let q_cart = matvec_di(&RECLAT, [1, 0, 0]);
+        assert!(test_ellipsoid()
+            .g_vectors(q_cart)
+            .contains(&matvec_di(&RECLAT, [-1, 0, 0])));
+        for dynmat in dynmats_of_batches(&[address]) {
+            assert!(dynmat.iter().flatten().all(|x| x.is_finite()));
         }
     }
 }

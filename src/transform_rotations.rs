@@ -4,7 +4,7 @@
 //! `D * Q^-1 * R * Q * D^-1` for each input rotation `R`, where
 //! `D = diag(d_diag)`, and verifies the result is integer-valued.
 
-use crate::common::{det_d, mat_i_to_d, matmul_d, nint, MatD, MatI};
+use crate::common::{inverse_d, mat_i_to_d, matmul_d, nint, MatI};
 
 const IDENTITY_TOL: f64 = 1e-5;
 
@@ -15,24 +15,6 @@ pub enum TransformRotationsError {
     /// A transformed rotation is not integer-valued within tolerance,
     /// meaning the grid breaks the crystal symmetry.
     SymmetryBroken,
-}
-
-fn inverse_f64(m: &MatD) -> Option<MatD> {
-    let d = det_d(m);
-    if d == 0.0 {
-        return None;
-    }
-    let mut c = [[0.0; 3]; 3];
-    c[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / d;
-    c[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) / d;
-    c[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / d;
-    c[0][1] = (m[2][1] * m[0][2] - m[2][2] * m[0][1]) / d;
-    c[1][1] = (m[2][2] * m[0][0] - m[2][0] * m[0][2]) / d;
-    c[2][1] = (m[2][0] * m[0][1] - m[2][1] * m[0][0]) / d;
-    c[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / d;
-    c[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) / d;
-    c[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / d;
-    Some(c)
 }
 
 /// Transform each rotation by `D * Q^-1 * R * Q * D^-1` and return
@@ -47,7 +29,7 @@ pub fn transform_rotations(
     debug_assert!(d_diag.iter().all(|&d| d >= 1));
 
     let q_d = mat_i_to_d(&q);
-    let q_inv = inverse_f64(&q_d).ok_or(TransformRotationsError::SingularQ)?;
+    let q_inv = inverse_d(&q_d).ok_or(TransformRotationsError::SingularQ)?;
 
     let mut out = Vec::with_capacity(rotations.len());
     for r in rotations {

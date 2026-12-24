@@ -15,7 +15,7 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::common::{matvec_dd, Cmplx, MatD, Vec3D};
-use crate::dynmat::{get_derivative_recip_dipole_dipole, make_hermitian};
+use crate::dynmat::{get_derivative_recip_dipole_dipole, make_hermitian, GVectorEllipsoid};
 
 /// Wang-NAC inputs for the derivative-of-dynmat path.  When the
 /// caller wants no NAC, pass `None`.
@@ -29,9 +29,9 @@ pub struct DerivativeNacParams<'a> {
 /// Gonze-Lee NAC inputs of `derivative_dynmats_at_qpoints_gonze`.
 ///
 /// `q_direction` is in reduced coordinates and is used only at the
-/// Gamma point.  `pos` are the positions of the primitive-cell atoms
-/// and `g_list` the reciprocal lattice vectors to sum over, both
-/// cartesian.  `nac_factor` and `lambda` are those given to
+/// Gamma point.  `pos` are the cartesian positions of the primitive-cell
+/// atoms.  `ellipsoid` selects the reciprocal lattice vectors to sum
+/// over for each q-point.  `nac_factor` and `lambda` are those given to
 /// `get_derivative_recip_dipole_dipole`.
 pub struct DerivativeGonzeParams<'a> {
     pub born: &'a [[[f64; 3]; 3]],
@@ -39,7 +39,7 @@ pub struct DerivativeGonzeParams<'a> {
     pub q_direction: Option<Vec3D>,
     pub nac_factor: f64,
     pub pos: &'a [Vec3D],
-    pub g_list: &'a [Vec3D],
+    pub ellipsoid: GVectorEllipsoid,
     pub lambda: f64,
 }
 
@@ -275,7 +275,7 @@ pub fn derivative_dynmats_at_qpoints_gonze(
                 };
                 get_derivative_recip_dipole_dipole(
                     dipole_dipole,
-                    gonze.g_list,
+                    &gonze.ellipsoid.g_vectors(q_cart),
                     num_patom,
                     q_cart,
                     direction,
@@ -670,7 +670,7 @@ mod tests {
         born: Vec<[[f64; 3]; 3]>,
         dielectric: MatD,
         pos: Vec<Vec3D>,
-        g_list: Vec<Vec3D>,
+        ellipsoid: GVectorEllipsoid,
     }
 
     const NUM_PATOM: usize = 2;
@@ -678,7 +678,7 @@ mod tests {
     const NUM_BAND: usize = NUM_PATOM * 3;
     const STRIDE: usize = 3 * NUM_BAND * NUM_BAND;
     const NAC_FACTOR: f64 = 0.7;
-    const LAMBDA: f64 = 0.9;
+    const LAMBDA: f64 = 0.3;
 
     fn fixture() -> Fixture {
         let mut rng = Lcg(20261116);
@@ -696,14 +696,7 @@ mod tests {
         // lattice is its transpose and reclat its inverse.
         let lattice = [[2.0, 1.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 5.0]];
         let reclat = [[0.5, 0.0, 0.0], [-0.125, 0.25, 0.0], [0.0, 0.0, 0.2]];
-        let mut g_list = Vec::new();
-        for a in -1..=1 {
-            for b in -1..=1 {
-                for c in -1..=1 {
-                    g_list.push(matvec_dd(&reclat, [a as f64, b as f64, c as f64]));
-                }
-            }
-        }
+        let dielectric = [[2.5, 0.2, -0.1], [0.2, 3.0, 0.05], [-0.1, 0.05, 2.0]];
         Fixture {
             fc,
             svecs,
@@ -717,9 +710,9 @@ mod tests {
                 [[1.0, 0.2, 0.0], [0.1, 1.5, -0.1], [0.0, -0.3, 0.8]],
                 [[-1.1, -0.2, 0.3], [-0.2, -1.4, 0.1], [0.05, 0.1, -0.8]],
             ],
-            dielectric: [[2.5, 0.2, -0.1], [0.2, 3.0, 0.05], [-0.1, 0.05, 2.0]],
+            dielectric,
             pos: vec![[0.1, 0.2, 0.3], [1.3, 2.1, 2.6]],
-            g_list,
+            ellipsoid: GVectorEllipsoid::new(&reclat, &dielectric, LAMBDA).unwrap(),
         }
     }
 
@@ -739,7 +732,7 @@ mod tests {
             q_direction,
             nac_factor: NAC_FACTOR,
             pos: &fx.pos,
-            g_list: &fx.g_list,
+            ellipsoid: fx.ellipsoid,
             lambda: LAMBDA,
         }
     }
@@ -981,6 +974,8 @@ mod tests {
         use crate::dynmat::{dynamical_matrices_at_qpoints_gonze, GonzeNacParams};
 
         let fx = fixture();
+        // The last q-point is outside the first Brillouin zone.
+        let qpoints = [QPOINTS[0], QPOINTS[1], [1.3, -2.2, 2.6]];
         // The correction at q = 0 does not depend on q, so it does not
         // change the difference.
         let dd_q0 = vec![[0.0, 0.0]; NUM_PATOM * 9];
@@ -992,12 +987,12 @@ mod tests {
             nac_factor: NAC_FACTOR,
             pos: &fx.pos,
             dd_q0: &dd_q0,
-            g_list: &fx.g_list,
+            ellipsoid: fx.ellipsoid,
             lambda: LAMBDA,
         };
-        let ddms = batch_gonze(&fx, &QPOINTS, &gonze_params(&fx, None));
+        let ddms = batch_gonze(&fx, &qpoints, &gonze_params(&fx, None));
         // The dipole-dipole part must be in the result.
-        let short_range = batch(&fx, &QPOINTS, None);
+        let short_range = batch(&fx, &qpoints, None);
         let difference = ddms
             .iter()
             .zip(short_range.iter())
@@ -1005,7 +1000,7 @@ mod tests {
             .fold(0.0, f64::max);
         assert!(difference > 1e-3);
 
-        for (ddm, &q) in ddms.chunks(STRIDE).zip(QPOINTS.iter()) {
+        for (ddm, &q) in ddms.chunks(STRIDE).zip(qpoints.iter()) {
             let expected = finite_difference(&fx, q, |qpoints| {
                 let mut dynmats = vec![[0.0, 0.0]; qpoints.len() * NUM_BAND * NUM_BAND];
                 dynamical_matrices_at_qpoints_gonze(
@@ -1044,7 +1039,7 @@ mod tests {
             let mut dipole_dipole = vec![[0.0, 0.0]; STRIDE];
             get_derivative_recip_dipole_dipole(
                 &mut dipole_dipole,
-                &fx.g_list,
+                &fx.ellipsoid.g_vectors(matvec_dd(&fx.reclat, q)),
                 NUM_PATOM,
                 matvec_dd(&fx.reclat, q),
                 (i_q == 0).then_some(direction_cart),
