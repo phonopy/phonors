@@ -93,7 +93,8 @@
 use std::f64::consts::PI;
 
 use crate::common::{
-    cmplx_scale, det_d, inverse_d, matvec_dd, matvec_di, transpose_d, Cmplx, MatD, Vec3D,
+    cmplx_add, cmplx_conj, cmplx_mul, cmplx_scale, det_d, inverse_d, matvec_dd, matvec_di,
+    transpose_d, Cmplx, MatD, Vec3D,
 };
 
 /// The terms of the two sums are included when their exponential function
@@ -203,6 +204,258 @@ pub fn symmetric_part(matrix: &MatD) -> MatD {
     out
 }
 
+/// Squared norm of the cartesian wave vector below which it is taken as
+/// zero.  Used for q + G in the sum over G, and for q at the Gamma point.
+pub const Q2_ZERO_TOLERANCE: f64 = 1e-10;
+
+/// Pairs (b, b') with b <= b' in the order of `SymmetricTensor`.
+const TENSOR_INDICES: [(usize, usize); 6] = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+
+/// Independent elements of a symmetric 3x3 matrix.
+type SymmetricTensor = [f64; 6];
+
+/// Sum over the reciprocal lattice vectors G in `g_list`.
+///
+/// `dielectric` must be symmetric.  `pos` are the cartesian positions
+/// r_j.  `q_direction_cart` is the direction n for the term with
+/// q + G = 0.
+///
+/// F(q + G) and its derivative are real and symmetric in (b, b'), and the
+/// phase factor of the pair (j, j') is p_j * conj(p_j') with
+/// p_j = exp(2 pi i G.r_j).  The exponential functions are therefore
+/// calculated for each atom, and the sum over G only for the pairs
+/// j <= j' and the six elements b <= b'.  The Born effective charges are
+/// multiplied after the sum.  The blocks (j', j) are the conjugate
+/// transposes of the blocks (j, j').
+pub struct ReciprocalSum<'a> {
+    pub g_list: &'a [Vec3D],
+    pub q_direction_cart: Option<Vec3D>,
+    pub born: &'a [[[f64; 3]; 3]],
+    pub dielectric: MatD,
+    pub pos: &'a [Vec3D],
+    pub lambda: f64,
+}
+
+impl ReciprocalSum<'_> {
+    /// Add the sum at the cartesian `q_cart` to `dd`, whose shape is
+    /// `[num_patom, 3, num_patom, 3]`.
+    pub fn add_to(&self, dd: &mut [Cmplx], q_cart: Vec3D) {
+        let l2 = 4.0 * self.lambda * self.lambda;
+        self.add_slabs(dd, q_cart, |q_k, is_limit| {
+            let b = quadratic_form(q_k, &self.dielectric);
+            let damping = if is_limit { 1.0 } else { (-b / l2).exp() };
+            let scaled = q_k.map(|x| x * (damping / b));
+            [TENSOR_INDICES.map(|(i, j)| scaled[i] * q_k[j])]
+        });
+    }
+
+    /// Add the derivative of the sum with respect to the cartesian
+    /// components of q to `dd`, whose shape is
+    /// `[3, num_patom, 3, num_patom, 3]`.
+    ///
+    /// ```text
+    /// dF_bb'/dQ_mu = exp(-B / (4 lambda^2))
+    ///     * ((delta_mu,b Q_b' + Q_b delta_mu,b') / B
+    ///        - Q_b Q_b' (eps.Q)_mu (2 / B^2 + 1 / (2 lambda^2 B)))
+    /// ```
+    pub fn add_derivative_to(&self, dd: &mut [Cmplx], q_cart: Vec3D) {
+        let l2 = 4.0 * self.lambda * self.lambda;
+        self.add_slabs(dd, q_cart, |q_k, _| {
+            let eps_q = matvec_dd(&self.dielectric, q_k);
+            let b = q_k[0] * eps_q[0] + q_k[1] * eps_q[1] + q_k[2] * eps_q[2];
+            let damping = (-b / l2).exp();
+            let linear_coef = damping / b;
+            let coef = linear_coef * (2.0 / b + 2.0 / l2);
+            [0, 1, 2].map(|mu| {
+                TENSOR_INDICES.map(|(i, j)| {
+                    let mut linear = 0.0;
+                    if mu == i {
+                        linear += q_k[j];
+                    }
+                    if mu == j {
+                        linear += q_k[i];
+                    }
+                    linear * linear_coef - q_k[i] * q_k[j] * eps_q[mu] * coef
+                })
+            })
+        });
+    }
+
+    /// Add sum_j' of the blocks (j, j') of the sum at q = 0 to `dd_q0`,
+    /// whose shape is `[num_patom, 3, 3]`.  `q_direction_cart` is not
+    /// used.
+    ///
+    /// The sum over j' is taken before the product of the factors of the
+    /// two atoms, so that the number of operations is proportional to the
+    /// number of atoms:
+    ///
+    /// ```text
+    /// sum_j' block(j, j')[a][a'] = sum_G w_j[a] conj(sum_j' w_j'[a'])
+    /// w_j[a] = sqrt(exp(-B / (4 lambda^2)) / B) sum_b G_b Z_j[b][a] p_j
+    /// ```
+    pub fn add_sum_over_atoms_at_gamma_to(&self, dd_q0: &mut [Cmplx]) {
+        let l2 = 4.0 * self.lambda * self.lambda;
+        let num_patom = self.pos.len();
+        debug_assert_eq!(dd_q0.len(), num_patom * 9);
+        let mut phases = AtomPhases::new(self.pos);
+        let mut w = vec![[[0.0f64; 2]; 3]; num_patom];
+        for &g in self.g_list {
+            if g[0] * g[0] + g[1] * g[1] + g[2] * g[2] < Q2_ZERO_TOLERANCE {
+                continue;
+            }
+            let b = quadratic_form(g, &self.dielectric);
+            let scale = ((-b / l2).exp() / b).sqrt();
+            phases.set(g);
+            let mut w_sum = [[0.0f64; 2]; 3];
+            for j in 0..num_patom {
+                for a in 0..3 {
+                    let g_born = g[0] * self.born[j][0][a]
+                        + g[1] * self.born[j][1][a]
+                        + g[2] * self.born[j][2][a];
+                    w[j][a] = cmplx_scale(scale * g_born, [phases.cos[j], phases.sin[j]]);
+                    w_sum[a] = cmplx_add(w_sum[a], w[j][a]);
+                }
+            }
+            for (block, w_j) in dd_q0.chunks_mut(9).zip(&w) {
+                for a in 0..3 {
+                    for ap in 0..3 {
+                        let elem = cmplx_mul(w_j[a], cmplx_conj(w_sum[ap]));
+                        block[a * 3 + ap] = cmplx_add(block[a * 3 + ap], elem);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Add sum_G tensor(q + G)[slab] exp(2 pi i G.(r_j - r_j')) with the
+    /// Born effective charges multiplied to each of the `N` slabs of
+    /// `dd`.
+    ///
+    /// The second argument of `tensor` is true for the term with
+    /// q + G = 0, for which the first argument is the direction.
+    fn add_slabs<const N: usize>(
+        &self,
+        dd: &mut [Cmplx],
+        q_cart: Vec3D,
+        tensor: impl Fn(Vec3D, bool) -> [SymmetricTensor; N],
+    ) {
+        let num_patom = self.pos.len();
+        let num_pairs = num_patom * (num_patom + 1) / 2;
+        let mut real = vec![[[0.0f64; 6]; N]; num_pairs];
+        let mut imag = vec![[[0.0f64; 6]; N]; num_pairs];
+        let mut phases = AtomPhases::new(self.pos);
+        for &g in self.g_list {
+            let q_k = [g[0] + q_cart[0], g[1] + q_cart[1], g[2] + q_cart[2]];
+            let norm2 = q_k[0] * q_k[0] + q_k[1] * q_k[1] + q_k[2] * q_k[2];
+            let t = if norm2 >= Q2_ZERO_TOLERANCE {
+                tensor(q_k, false)
+            } else if let Some(direction) = self.q_direction_cart {
+                tensor(direction, true)
+            } else {
+                continue;
+            };
+            phases.set(g);
+            let mut start = 0;
+            for j in 0..num_patom {
+                let (cos_j, sin_j) = (phases.cos[j], phases.sin[j]);
+                let end = start + num_patom - j;
+                let pairs = real[start..end].iter_mut().zip(&mut imag[start..end]);
+                let atoms = phases.cos[j..].iter().zip(&phases.sin[j..]);
+                for ((re, im), (cos_jp, sin_jp)) in pairs.zip(atoms) {
+                    let cos = cos_j * cos_jp + sin_j * sin_jp;
+                    let sin = sin_j * cos_jp - cos_j * sin_jp;
+                    for slab in 0..N {
+                        for k in 0..6 {
+                            re[slab][k] += t[slab][k] * cos;
+                            im[slab][k] += t[slab][k] * sin;
+                        }
+                    }
+                }
+                start = end;
+            }
+        }
+
+        let mut pair = 0;
+        for j in 0..num_patom {
+            for jp in j..num_patom {
+                let blocks: [_; N] = std::array::from_fn(|slab| {
+                    [real[pair][slab], imag[pair][slab]].map(|elems| {
+                        multiply_borns(&self.born[j], &full_matrix(&elems), &self.born[jp], 1.0)
+                    })
+                });
+                add_block_and_conjugate_transpose(dd, num_patom, j, jp, &blocks);
+                pair += 1;
+            }
+        }
+    }
+}
+
+/// exp(2 pi i G.(r_j - r_0)) of all the atoms j for one G.
+///
+/// Only the products p_j * conj(p_j') are used, so that the origin can be
+/// taken at the first atom, for which the factor is 1.
+struct AtomPhases {
+    relative_pos: Vec<Vec3D>,
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+}
+
+impl AtomPhases {
+    fn new(pos: &[Vec3D]) -> Self {
+        let relative = |r: &Vec3D| [0, 1, 2].map(|k| r[k] - pos[0][k]);
+        Self {
+            relative_pos: pos.iter().map(relative).collect(),
+            cos: vec![1.0; pos.len()],
+            sin: vec![0.0; pos.len()],
+        }
+    }
+
+    fn set(&mut self, g: Vec3D) {
+        for j in 1..self.relative_pos.len() {
+            let r = self.relative_pos[j];
+            let phase = 2.0 * PI * (r[0] * g[0] + r[1] * g[1] + r[2] * g[2]);
+            (self.sin[j], self.cos[j]) = phase.sin_cos();
+        }
+    }
+}
+
+fn full_matrix(tensor: &SymmetricTensor) -> MatD {
+    let mut matrix = [[0.0; 3]; 3];
+    for (elem, (i, j)) in tensor.iter().zip(TENSOR_INDICES) {
+        matrix[i][j] = *elem;
+        matrix[j][i] = *elem;
+    }
+    matrix
+}
+
+/// Add the blocks (`j`, `jp`) of the `N` slabs to `dd`, and their
+/// conjugate transposes to the blocks (`jp`, `j`) when the atoms are
+/// different.  `blocks[slab]` has the real and imaginary parts.
+fn add_block_and_conjugate_transpose<const N: usize>(
+    dd: &mut [Cmplx],
+    num_patom: usize,
+    j: usize,
+    jp: usize,
+    blocks: &[[MatD; 2]; N],
+) {
+    let num_band = num_patom * 3;
+    let slab_size = num_band * num_band;
+    debug_assert_eq!(dd.len(), N * slab_size);
+    for (slab, [real, imag]) in dd.chunks_mut(slab_size).zip(blocks) {
+        for a in 0..3 {
+            for ap in 0..3 {
+                let (row, column) = (j * 3 + a, jp * 3 + ap);
+                slab[row * num_band + column][0] += real[a][ap];
+                slab[row * num_band + column][1] += imag[a][ap];
+                if j != jp {
+                    slab[column * num_band + row][0] += real[a][ap];
+                    slab[column * num_band + row][1] -= imag[a][ap];
+                }
+            }
+        }
+    }
+}
+
 /// Terms of the sum over l for all the pairs of atoms.
 ///
 /// The terms do not depend on q, and one object is used for many
@@ -296,11 +549,8 @@ impl RealSpaceSum {
         q_cart: Vec3D,
         weight: impl Fn(Vec3D, Cmplx) -> [Cmplx; N],
     ) {
-        let num_band = self.num_patom * 3;
-        let slab_size = num_band * num_band;
-        debug_assert_eq!(dd.len(), N * slab_size);
         for pair in &self.pairs {
-            let mut blocks = [[[[0.0f64; 2]; 3]; 3]; N];
+            let mut blocks = [[[[0.0f64; 3]; 3]; 2]; N];
             for (r, m) in &pair.terms {
                 let phase = 2.0 * PI * (q_cart[0] * r[0] + q_cart[1] * r[1] + q_cart[2] * r[2]);
                 let (sin, cos) = phase.sin_cos();
@@ -308,26 +558,13 @@ impl RealSpaceSum {
                 for (block, w) in blocks.iter_mut().zip(weights) {
                     for a in 0..3 {
                         for ap in 0..3 {
-                            block[a][ap][0] += m[a][ap] * w[0];
-                            block[a][ap][1] += m[a][ap] * w[1];
+                            block[0][a][ap] += m[a][ap] * w[0];
+                            block[1][a][ap] += m[a][ap] * w[1];
                         }
                     }
                 }
             }
-            for (slab, block) in dd.chunks_mut(slab_size).zip(&blocks) {
-                for a in 0..3 {
-                    for ap in 0..3 {
-                        let (row, column) = (pair.j * 3 + a, pair.jp * 3 + ap);
-                        let elem = block[a][ap];
-                        slab[row * num_band + column][0] += elem[0];
-                        slab[row * num_band + column][1] += elem[1];
-                        if pair.j != pair.jp {
-                            slab[column * num_band + row][0] += elem[0];
-                            slab[column * num_band + row][1] -= elem[1];
-                        }
-                    }
-                }
-            }
+            add_block_and_conjugate_transpose(dd, self.num_patom, pair.j, pair.jp, &blocks);
         }
     }
 }
@@ -490,6 +727,147 @@ mod tests {
         }
         assert!(expected.len() > 20);
         assert_eq!(sums.reciprocal.lattice_vectors(q_cart), expected);
+    }
+
+    /// The sum over G as written in the module documentation, for each
+    /// pair of atoms and all the elements.  The first slab is the sum and
+    /// the other three are its derivatives, for which the exponential
+    /// function is included also in the term with q + G = 0.
+    fn sum_over_pairs(sum: &ReciprocalSum, q_cart: Vec3D) -> Vec<Cmplx> {
+        let num_band = sum.pos.len() * 3;
+        let mut out = vec![[0.0; 2]; 4 * num_band * num_band];
+        for g in sum.g_list {
+            let mut q_k = [0, 1, 2].map(|k| q_cart[k] + g[k]);
+            let is_limit = q_k.iter().map(|x| x * x).sum::<f64>() < 1e-10;
+            if is_limit {
+                match sum.q_direction_cart {
+                    Some(direction) => q_k = direction,
+                    None => continue,
+                }
+            }
+            let form = quadratic_form(q_k, &sum.dielectric);
+            let damping = (-form / (4.0 * sum.lambda * sum.lambda)).exp();
+            let eps_q = matvec_dd(&sum.dielectric, q_k);
+            for adrs in 0..out.len() {
+                let (slab, row, column) = (
+                    adrs / (num_band * num_band),
+                    adrs / num_band % num_band,
+                    adrs % num_band,
+                );
+                let (j, a, jp, ap) = (row / 3, row % 3, column / 3, column % 3);
+                let phase: f64 = (0..3)
+                    .map(|k| g[k] * (sum.pos[j][k] - sum.pos[jp][k]))
+                    .sum();
+                let (sin, cos) = (2.0 * PI * phase).sin_cos();
+                for b in 0..3 {
+                    for bp in 0..3 {
+                        let f = if slab == 0 {
+                            q_k[b] * q_k[bp] / form * if is_limit { 1.0 } else { damping }
+                        } else {
+                            let mu = slab - 1;
+                            let delta = |k: usize| if k == mu { 1.0 } else { 0.0 };
+                            let linear = delta(b) * q_k[bp] + q_k[b] * delta(bp);
+                            let coef =
+                                2.0 / (form * form) + 1.0 / (2.0 * sum.lambda * sum.lambda * form);
+                            (linear / form - q_k[b] * q_k[bp] * eps_q[mu] * coef) * damping
+                        };
+                        let elem = sum.born[j][b][a] * f * sum.born[jp][bp][ap];
+                        out[adrs][0] += elem * cos;
+                        out[adrs][1] += elem * sin;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_close(actual: &[Cmplx], expected: &[Cmplx]) {
+        assert_eq!(actual.len(), expected.len());
+        let largest = expected
+            .iter()
+            .flatten()
+            .fold(0.0, |m: f64, x| m.max(x.abs()));
+        // Guard against a comparison of zeros with zeros.
+        assert!(largest > 1e-4);
+        for (x, y) in actual.iter().flatten().zip(expected.iter().flatten()) {
+            assert!((x - y).abs() < 1e-13 * largest.max(1.0), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn reciprocal_sum_matches_sum_over_pairs() {
+        // Atoms without site symmetry, Born effective charges that are
+        // not symmetric, and an anisotropic dielectric constant.
+        let dielectric = [[6.0, 0.6, 0.1], [0.6, 4.0, 0.2], [0.1, 0.2, 1.2]];
+        let born = [
+            [[2.0, -2.5, 0.4], [-0.5, -0.4, -0.2], [-2.0, -0.2, -0.8]],
+            [[3.3, -0.6, -0.4], [0.2, -1.8, 0.0], [-0.8, 0.4, -0.4]],
+            [[-0.5, 0.9, 0.3], [0.4, -0.2, 2.1], [-0.8, -1.0, 0.7]],
+        ];
+        let pos = [[0.4, 0.3, 0.2], [2.9, 1.7, 1.1], [1.5, 3.4, 3.9]];
+        let lambda = 0.15;
+        let sums = DipoleDipoleSums::new(&RECLAT, &dielectric, &born, &pos, lambda).unwrap();
+        let direction = Some([0.3, -0.1, 0.2]);
+        let cases = [
+            ([0.13, -0.42, 0.37], None),
+            ([3.2, -2.7, 1.45], direction),
+            ([0.0, 0.0, 0.0], None),
+            ([0.0, 0.0, 0.0], direction),
+            ([1.0, 0.0, -1.0], direction),
+        ];
+        // The number of atoms is changed to include the case of one atom.
+        for num_patom in 1..=3 {
+            for (q, q_direction_cart) in cases {
+                let q_cart = matvec_dd(&RECLAT, q);
+                let g_list = sums.reciprocal.lattice_vectors(q_cart);
+                let sum = ReciprocalSum {
+                    g_list: &g_list,
+                    q_direction_cart,
+                    born: &born[..num_patom],
+                    dielectric,
+                    pos: &pos[..num_patom],
+                    lambda,
+                };
+                let expected = sum_over_pairs(&sum, q_cart);
+                let (expected_dd, expected_derivative) =
+                    expected.split_at(num_patom * num_patom * 9);
+
+                let mut dd = vec![[0.0; 2]; expected_dd.len()];
+                sum.add_to(&mut dd, q_cart);
+                assert_close(&dd, expected_dd);
+
+                // The derivative is zero at q = 0 for one atom without
+                // the direction.
+                let mut derivative = vec![[0.0; 2]; expected_derivative.len()];
+                sum.add_derivative_to(&mut derivative, q_cart);
+                if num_patom > 1 || q != [0.0; 3] || q_direction_cart.is_some() {
+                    assert_close(&derivative, expected_derivative);
+                } else {
+                    assert!(derivative.iter().flatten().all(|x| x.abs() < 1e-12));
+                }
+
+                // With all the vectors, G and -G are both included and the
+                // sum is real.  The first half of them, which has only one
+                // of G and -G, is used so that the imaginary part is also
+                // compared.
+                if q == [0.0; 3] && q_direction_cart.is_none() {
+                    let sum = ReciprocalSum {
+                        g_list: &g_list[..g_list.len() / 2],
+                        ..sum
+                    };
+                    let mut dd_q0 = vec![[0.0; 2]; num_patom * 9];
+                    sum.add_sum_over_atoms_at_gamma_to(&mut dd_q0);
+                    let mut expected_q0 = vec![[0.0; 2]; num_patom * 9];
+                    let blocks = &sum_over_pairs(&sum, q_cart)[..num_patom * num_patom * 9];
+                    for (adrs, elem) in blocks.iter().enumerate() {
+                        let (row, column) = (adrs / (num_patom * 3), adrs % (num_patom * 3));
+                        let total = &mut expected_q0[row * 3 + column % 3];
+                        *total = cmplx_add(*total, *elem);
+                    }
+                    assert_close(&dd_q0, &expected_q0);
+                }
+            }
+        }
     }
 
     #[test]

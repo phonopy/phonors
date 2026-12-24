@@ -1282,7 +1282,7 @@ fn dipole_dipole_sums(
 /// The definition is in `src/dipole_dipole.rs`.
 ///
 /// The |K|=0 threshold is the algorithmic constant `Q2_ZERO_TOLERANCE`
-/// (in `dynmat.rs`); it is not exposed because no caller varies it.
+/// (in `dipole_dipole.rs`); it is not exposed because no caller varies it.
 #[pyfunction]
 #[pyo3(name = "recip_dipole_dipole_q0")]
 #[allow(clippy::too_many_arguments)]

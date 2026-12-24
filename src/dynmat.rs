@@ -13,7 +13,10 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::common::{matvec_dd, matvec_di, Cmplx, MatD, Vec3D, Vec3I};
-use crate::dipole_dipole::{quadratic_form, symmetric_part, DipoleDipoleSums, RealSpaceSum};
+use crate::dipole_dipole::{
+    quadratic_form, symmetric_part, DipoleDipoleSums, RealSpaceSum, ReciprocalSum,
+    Q2_ZERO_TOLERANCE,
+};
 
 /// Build the dynamical matrix at a single q-point.
 ///
@@ -209,130 +212,6 @@ pub fn get_charge_sum(
     }
 }
 
-/// Per-G accumulation into the [i, alpha, j, beta] dipole-dipole
-/// buffer.  Mirrors `get_dd_at_g` in `c/dynmat.c`.  The phase uses
-/// G (not G+q) to give the C-type dynamical matrix.
-fn dd_at_g(
-    dd_part: &mut [Cmplx],
-    i: usize,
-    j: usize,
-    g_vec: Vec3D,
-    num_patom: usize,
-    pos: &[Vec3D],
-    kk: &MatD,
-) {
-    let mut phase = 0.0;
-    for k in 0..3 {
-        phase += (pos[i][k] - pos[j][k]) * g_vec[k];
-    }
-    phase *= 2.0 * PI;
-    let cos_phase = phase.cos();
-    let sin_phase = phase.sin();
-    for k in 0..3 {
-        for l in 0..3 {
-            let adrs = i * num_patom * 9 + k * num_patom * 3 + j * 3 + l;
-            dd_part[adrs][0] += kk[k][l] * cos_phase;
-            dd_part[adrs][1] += kk[k][l] * sin_phase;
-        }
-    }
-}
-
-/// Build the dipole-dipole reciprocal sum into the
-/// [i, alpha, j, beta] (real, imag) flat buffer.  Mirrors `get_dd`
-/// in `c/dynmat.c`.
-///
-/// The term with K = q + G = 0 is looked for at every G, so `q_cart`
-/// may be any q-point, inside or outside the first Brillouin zone.
-/// This term contributes zero when `q_direction_cart` is `None` (used
-/// for the q0 path here); otherwise it is the limit along the
-/// q-direction.
-#[allow(clippy::too_many_arguments)]
-fn get_dd(
-    dd_part: &mut [Cmplx],
-    g_list: &[Vec3D],
-    num_patom: usize,
-    q_cart: Vec3D,
-    q_direction_cart: Option<Vec3D>,
-    dielectric: &MatD,
-    pos: &[Vec3D],
-    lambda: f64,
-) {
-    let l2 = 4.0 * lambda * lambda;
-    let mut kk: Vec<MatD> = vec![[[0.0; 3]; 3]; g_list.len()];
-    for (g, kk_g) in g_list.iter().zip(kk.iter_mut()) {
-        let q_k = [g[0] + q_cart[0], g[1] + q_cart[1], g[2] + q_cart[2]];
-        let norm = q_k[0] * q_k[0] + q_k[1] * q_k[1] + q_k[2] * q_k[2];
-        if norm < Q2_ZERO_TOLERANCE {
-            if let Some(qd) = q_direction_cart {
-                let dpart = quadratic_form(qd, dielectric);
-                for i in 0..3 {
-                    for j in 0..3 {
-                        kk_g[i][j] = qd[i] * qd[j] / dpart;
-                    }
-                }
-            }
-            // q_direction_cart == None leaves kk_g at zero.
-            continue;
-        }
-        let dpart = quadratic_form(q_k, dielectric);
-        let damp = (-dpart / l2).exp();
-        for i in 0..3 {
-            for j in 0..3 {
-                kk_g[i][j] = q_k[i] * q_k[j] / dpart * damp;
-            }
-        }
-    }
-
-    // Sequential to avoid races on dd_part (matches the C comment).
-    for (g, kk_g) in g_list.iter().zip(kk.iter()) {
-        for i in 0..num_patom {
-            for j in 0..num_patom {
-                dd_at_g(dd_part, i, j, *g, num_patom, pos, kk_g);
-            }
-        }
-    }
-}
-
-/// Per-(i, j) Born-charge multiplication for the reciprocal
-/// dipole-dipole sum.  Mirrors `multiply_borns_at_ij`.
-fn multiply_borns_at_ij(
-    dd: &mut [Cmplx],
-    i: usize,
-    j: usize,
-    dd_in: &[Cmplx],
-    num_patom: usize,
-    born: &[[[f64; 3]; 3]],
-) {
-    for k in 0..3 {
-        for l in 0..3 {
-            let adrs = i * num_patom * 9 + k * num_patom * 3 + j * 3 + l;
-            let mut acc = [0.0f64; 2];
-            for m in 0..3 {
-                for n in 0..3 {
-                    let adrs_in = i * num_patom * 9 + m * num_patom * 3 + j * 3 + n;
-                    let zz = born[i][m][k] * born[j][n][l];
-                    acc[0] += dd_in[adrs_in][0] * zz;
-                    acc[1] += dd_in[adrs_in][1] * zz;
-                }
-            }
-            dd[adrs][0] += acc[0];
-            dd[adrs][1] += acc[1];
-        }
-    }
-}
-
-/// Apply Born charges to the [i, alpha, j, beta] buffer.  Mirrors
-/// `multiply_borns` in `c/dynmat.c`.  Each (i, j) entry of `dd` is
-/// independent so this is naturally parallel; we keep it
-/// sequential here to match the existing scalar path.
-fn multiply_borns(dd: &mut [Cmplx], dd_in: &[Cmplx], num_patom: usize, born: &[[[f64; 3]; 3]]) {
-    for i in 0..num_patom {
-        for j in 0..num_patom {
-            multiply_borns_at_ij(dd, i, j, dd_in, num_patom, born);
-        }
-    }
-}
-
 /// Build the q=0 dipole-dipole correction `dd_q0` used by the
 /// Gonze-Lee NAC.  Mirrors `dym_get_recip_dipole_dipole_q0`.
 ///
@@ -360,40 +239,27 @@ pub fn get_recip_dipole_dipole_q0(
     debug_assert_eq!(born.len(), num_patom);
     debug_assert_eq!(pos.len(), num_patom);
 
-    let n2 = num_patom * num_patom * 9;
-    let mut dd_tmp1: Vec<Cmplx> = vec![[0.0; 2]; n2];
-    let mut dd_tmp2: Vec<Cmplx> = vec![[0.0; 2]; n2];
-
-    let zero_vec = [0.0, 0.0, 0.0];
-    get_dd(
-        &mut dd_tmp1,
-        g_list,
-        num_patom,
-        zero_vec,
-        None,
-        dielectric,
-        pos,
-        lambda,
-    );
-
-    multiply_borns(&mut dd_tmp2, &dd_tmp1, num_patom, born);
-    real_space.add_to(&mut dd_tmp2, zero_vec);
-
     for c in dd_q0.iter_mut() {
         *c = [0.0, 0.0];
     }
+    ReciprocalSum {
+        g_list,
+        q_direction_cart: None,
+        born,
+        dielectric: symmetric_part(dielectric),
+        pos,
+        lambda,
+    }
+    .add_sum_over_atoms_at_gamma_to(dd_q0);
 
-    for i in 0..num_patom {
-        for k in 0..3 {
-            for l in 0..3 {
-                let adrs = i * 9 + k * 3 + l;
-                for j in 0..num_patom {
-                    let adrs_tmp = i * num_patom * 9 + k * num_patom * 3 + j * 3 + l;
-                    dd_q0[adrs][0] += dd_tmp2[adrs_tmp][0];
-                    dd_q0[adrs][1] += dd_tmp2[adrs_tmp][1];
-                }
-            }
-        }
+    let num_band = num_patom * 3;
+    let mut dd_real: Vec<Cmplx> = vec![[0.0; 2]; num_band * num_band];
+    real_space.add_to(&mut dd_real, [0.0; 3]);
+    for (adrs, elem) in dd_real.iter().enumerate() {
+        let (row, column) = (adrs / num_band, adrs % num_band);
+        let sum = &mut dd_q0[row * 3 + column % 3];
+        sum[0] += elem[0];
+        sum[1] += elem[1];
     }
 
     // Per-atom (alpha, beta) Hermitian symmetrization of the 3x3 block.
@@ -448,20 +314,15 @@ pub fn get_recip_dipole_dipole(
     for c in dd.iter_mut() {
         *c = [0.0, 0.0];
     }
-    let mut dd_tmp: Vec<Cmplx> = vec![[0.0; 2]; n2];
-
-    get_dd(
-        &mut dd_tmp,
+    ReciprocalSum {
         g_list,
-        num_patom,
-        q_cart,
         q_direction_cart,
-        dielectric,
+        born,
+        dielectric: symmetric_part(dielectric),
         pos,
         lambda,
-    );
-
-    multiply_borns(dd, &dd_tmp, num_patom, born);
+    }
+    .add_to(dd, q_cart);
     real_space.add_to(dd, q_cart);
 
     for i in 0..num_patom {
@@ -490,7 +351,7 @@ pub fn get_recip_dipole_dipole(
 /// (flat `3 * num_patom^2 * 9`); the leading axis is the cartesian
 /// derivative direction.  `factor` is `4*pi/V * unit_conversion` and
 /// is applied to the entire output.  `q_direction_cart` is used only
-/// when the G=0 term is reached at q=0 (matching `get_dd`).  No
+/// for the term with q + G = 0.  No
 /// `dd_q0` argument: the translational-invariance correction
 /// (Eq. (52) of the JPCM review) is q-independent and contributes
 /// zero to the derivative.
@@ -517,114 +378,20 @@ pub fn get_derivative_recip_dipole_dipole(
         *c = [0.0, 0.0];
     }
 
-    // Pre-compute T_mu(Q) * exp(-B/(4 Lambda^2)) per G.  See
-    // `dDdq/main.tex`: T_mu has shape (3, 3, 3) over (mu, beta, beta').
-    let lambda_sq = lambda * lambda;
-    let dielectric = &symmetric_part(dielectric);
-    let mut kk: Vec<[MatD; 3]> = vec![[[[0.0; 3]; 3]; 3]; g_list.len()];
-    for (g, kk_g) in g_list.iter().zip(kk.iter_mut()) {
-        let q_k = [g[0] + q_cart[0], g[1] + q_cart[1], g[2] + q_cart[2]];
-        let norm = q_k[0] * q_k[0] + q_k[1] * q_k[1] + q_k[2] * q_k[2];
-        if norm < Q2_ZERO_TOLERANCE {
-            if let Some(qd) = q_direction_cart {
-                fill_t_mu_slab(kk_g, qd, dielectric, lambda_sq);
-            }
-            // q_direction_cart == None leaves kk_g at zero.
-            continue;
-        }
-        fill_t_mu_slab(kk_g, q_k, dielectric, lambda_sq);
+    ReciprocalSum {
+        g_list,
+        q_direction_cart,
+        born,
+        dielectric: symmetric_part(dielectric),
+        pos,
+        lambda,
     }
-
-    // Accumulate the phased sum into a "pre-Born" buffer.
-    let mut dd_tmp: Vec<Cmplx> = vec![[0.0; 2]; 3 * n_per_mu];
-    for (g, kk_g) in g_list.iter().zip(kk.iter()) {
-        for i in 0..num_patom {
-            for j in 0..num_patom {
-                d_dd_at_g(&mut dd_tmp, i, j, *g, num_patom, pos, kk_g);
-            }
-        }
-    }
-
-    // Apply Born charges per mu slab.  Each slab has the same
-    // [num_patom, 3, num_patom, 3] layout as `get_recip_dipole_dipole`.
-    for mu in 0..3 {
-        let offset = mu * n_per_mu;
-        multiply_borns(
-            &mut dd[offset..offset + n_per_mu],
-            &dd_tmp[offset..offset + n_per_mu],
-            num_patom,
-            born,
-        );
-    }
-
+    .add_derivative_to(dd, q_cart);
     real_space.add_derivative_to(dd, q_cart);
 
     for c in dd.iter_mut() {
         c[0] *= factor;
         c[1] *= factor;
-    }
-}
-
-/// Fill `out[mu][beta][beta']` with T_mu(Q; beta, beta') * exp(-B/(4
-/// Lambda^2)) at a single Q.  Used by
-/// `get_derivative_recip_dipole_dipole`.  B is assumed non-zero (the
-/// caller short-circuits the Q=0 case).
-fn fill_t_mu_slab(out: &mut [MatD; 3], q_k: Vec3D, dielectric: &MatD, lambda_sq: f64) {
-    let mut v = [0.0f64; 3];
-    for i in 0..3 {
-        let mut s = 0.0;
-        for j in 0..3 {
-            s += dielectric[i][j] * q_k[j];
-        }
-        v[i] = s;
-    }
-    let b = q_k[0] * v[0] + q_k[1] * v[1] + q_k[2] * v[2];
-    let inv_b = 1.0 / b;
-    let damp = (-b / (4.0 * lambda_sq)).exp();
-    let k_coef = 2.0 / (b * b) + 1.0 / (2.0 * lambda_sq * b);
-    for mu in 0..3 {
-        let k_mu = v[mu] * k_coef;
-        for beta in 0..3 {
-            let dmb = if mu == beta { 1.0 } else { 0.0 };
-            for betap in 0..3 {
-                let dmbp = if mu == betap { 1.0 } else { 0.0 };
-                let t =
-                    (dmb * q_k[betap] + q_k[beta] * dmbp) * inv_b - q_k[beta] * q_k[betap] * k_mu;
-                out[mu][beta][betap] = t * damp;
-            }
-        }
-    }
-}
-
-/// Per-G accumulation into the derivative `[mu, i, alpha, j, beta]`
-/// buffer.  Same phase convention as `dd_at_g`; just adds a leading
-/// `mu` slab dimension.
-fn d_dd_at_g(
-    dd_part: &mut [Cmplx],
-    i: usize,
-    j: usize,
-    g_vec: Vec3D,
-    num_patom: usize,
-    pos: &[Vec3D],
-    kk: &[MatD; 3],
-) {
-    let mut phase = 0.0;
-    for k in 0..3 {
-        phase += (pos[i][k] - pos[j][k]) * g_vec[k];
-    }
-    phase *= 2.0 * PI;
-    let cos_phase = phase.cos();
-    let sin_phase = phase.sin();
-    let n_per_mu = num_patom * num_patom * 9;
-    for mu in 0..3 {
-        let mu_offset = mu * n_per_mu;
-        for k in 0..3 {
-            for l in 0..3 {
-                let adrs = mu_offset + i * num_patom * 9 + k * num_patom * 3 + j * 3 + l;
-                dd_part[adrs][0] += kk[mu][k][l] * cos_phase;
-                dd_part[adrs][1] += kk[mu][k][l] * sin_phase;
-            }
-        }
     }
 }
 
@@ -692,14 +459,6 @@ fn needs_nac(has_born: bool, at_gamma: bool, has_q_direction: bool) -> bool {
     }
     true
 }
-
-/// Squared-norm tolerance on the cartesian q-vector used to decide
-/// whether a q-point sits at Gamma.  Equivalent to `|q_cart| < 1e-5`
-/// but compared against the squared norm so the per-call `sqrt` is
-/// avoided (sqrt is monotone, so the two predicates agree on every
-/// non-NaN input).  Used both by `at_gamma_continuous` and inside
-/// `get_dd` for the K=0 special case in the dipole-dipole sum.
-const Q2_ZERO_TOLERANCE: f64 = 1e-10;
 
 /// True when the squared cartesian norm of the q-point is below
 /// `Q2_ZERO_TOLERANCE` (i.e. the q-point coincides with Gamma to
