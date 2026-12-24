@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- The sum over the reciprocal lattice vectors in the NAC of Gonze and Lee
+  is faster for primitive cells with many atoms.  The phase factors are
+  calculated for each atom instead of each pair of atoms.  The results
+  are the same within the rounding errors.
 - The functions of the NAC of Gonze and Lee include the sum over the
   lattice vectors in real space, in addition to the sum over the
   reciprocal lattice vectors.  The dipole-dipole part then does not
