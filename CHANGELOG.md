@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- The functions of the NAC of Gonze and Lee include the sum over the
+  lattice vectors in real space, in addition to the sum over the
+  reciprocal lattice vectors.  The dipole-dipole part then does not
+  depend on lambda, which determines only the numbers of the terms of the
+  two sums.  Without the sum in real space, an error remained when lambda
+  was small for the size of the primitive cell.  The arguments are the
+  same, and the definition is in `src/dipole_dipole.rs`.  `libm` is added
+  to the dependencies for the complementary error function.
 - The functions of the NAC of Gonze and Lee no longer take `g_list`.
   They select the reciprocal lattice vectors G of the dipole-dipole sum
   for each q-point, as those for which

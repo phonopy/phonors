@@ -15,7 +15,8 @@ use std::f64::consts::PI;
 use rayon::prelude::*;
 
 use crate::common::{matvec_dd, Cmplx, MatD, Vec3D};
-use crate::dynmat::{get_derivative_recip_dipole_dipole, make_hermitian, GVectorEllipsoid};
+use crate::dipole_dipole::DipoleDipoleSums;
+use crate::dynmat::{get_derivative_recip_dipole_dipole, make_hermitian};
 
 /// Wang-NAC inputs for the derivative-of-dynmat path.  When the
 /// caller wants no NAC, pass `None`.
@@ -30,8 +31,7 @@ pub struct DerivativeNacParams<'a> {
 ///
 /// `q_direction` is in reduced coordinates and is used only at the
 /// Gamma point.  `pos` are the cartesian positions of the primitive-cell
-/// atoms.  `ellipsoid` selects the reciprocal lattice vectors to sum
-/// over for each q-point.  `nac_factor` and `lambda` are those given to
+/// atoms.  `sums` are the terms of the dipole-dipole part.  `nac_factor` and `lambda` are those given to
 /// `get_derivative_recip_dipole_dipole`.
 pub struct DerivativeGonzeParams<'a> {
     pub born: &'a [[[f64; 3]; 3]],
@@ -39,7 +39,7 @@ pub struct DerivativeGonzeParams<'a> {
     pub q_direction: Option<Vec3D>,
     pub nac_factor: f64,
     pub pos: &'a [Vec3D],
-    pub ellipsoid: GVectorEllipsoid,
+    pub sums: DipoleDipoleSums,
     pub lambda: f64,
 }
 
@@ -222,7 +222,7 @@ pub fn derivative_dynmats_at_qpoints(
 /// (Gonze-Lee NAC path).  Parallel over q-points with rayon.
 ///
 /// `fc` are the short-range force constants.  At each q-point, the
-/// derivative of the reciprocal dipole-dipole sum divided by
+/// derivative of the dipole-dipole part divided by
 /// `sqrt(m_i m_j)` is added to the derivative of the short-range part,
 /// and every element of each slab is Hermitian symmetrized.  The layout
 /// of `ddms` and the other arguments are those of
@@ -275,7 +275,8 @@ pub fn derivative_dynmats_at_qpoints_gonze(
                 };
                 get_derivative_recip_dipole_dipole(
                     dipole_dipole,
-                    &gonze.ellipsoid.g_vectors(q_cart),
+                    &gonze.sums.reciprocal.lattice_vectors(q_cart),
+                    &gonze.sums.real,
                     num_patom,
                     q_cart,
                     direction,
@@ -670,7 +671,7 @@ mod tests {
         born: Vec<[[f64; 3]; 3]>,
         dielectric: MatD,
         pos: Vec<Vec3D>,
-        ellipsoid: GVectorEllipsoid,
+        sums: DipoleDipoleSums,
     }
 
     const NUM_PATOM: usize = 2;
@@ -678,7 +679,8 @@ mod tests {
     const NUM_BAND: usize = NUM_PATOM * 3;
     const STRIDE: usize = 3 * NUM_BAND * NUM_BAND;
     const NAC_FACTOR: f64 = 0.7;
-    const LAMBDA: f64 = 0.3;
+    /// Both sums have terms with this value.
+    const LAMBDA: f64 = 0.15;
 
     fn fixture() -> Fixture {
         let mut rng = Lcg(20261116);
@@ -696,7 +698,13 @@ mod tests {
         // lattice is its transpose and reclat its inverse.
         let lattice = [[2.0, 1.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 5.0]];
         let reclat = [[0.5, 0.0, 0.0], [-0.125, 0.25, 0.0], [0.0, 0.0, 0.2]];
+        let born = vec![
+            [[1.0, 0.2, 0.0], [0.1, 1.5, -0.1], [0.0, -0.3, 0.8]],
+            [[-1.1, -0.2, 0.3], [-0.2, -1.4, 0.1], [0.05, 0.1, -0.8]],
+        ];
+        let pos = vec![[0.1, 0.2, 0.3], [1.3, 2.1, 2.6]];
         let dielectric = [[2.5, 0.2, -0.1], [0.2, 3.0, 0.05], [-0.1, 0.05, 2.0]];
+        let sums = DipoleDipoleSums::new(&reclat, &dielectric, &born, &pos, LAMBDA).unwrap();
         Fixture {
             fc,
             svecs,
@@ -706,13 +714,10 @@ mod tests {
             p2s_map: vec![0, 2],
             lattice,
             reclat,
-            born: vec![
-                [[1.0, 0.2, 0.0], [0.1, 1.5, -0.1], [0.0, -0.3, 0.8]],
-                [[-1.1, -0.2, 0.3], [-0.2, -1.4, 0.1], [0.05, 0.1, -0.8]],
-            ],
+            born,
             dielectric,
-            pos: vec![[0.1, 0.2, 0.3], [1.3, 2.1, 2.6]],
-            ellipsoid: GVectorEllipsoid::new(&reclat, &dielectric, LAMBDA).unwrap(),
+            pos,
+            sums,
         }
     }
 
@@ -732,7 +737,7 @@ mod tests {
             q_direction,
             nac_factor: NAC_FACTOR,
             pos: &fx.pos,
-            ellipsoid: fx.ellipsoid,
+            sums: fx.sums.clone(),
             lambda: LAMBDA,
         }
     }
@@ -987,7 +992,7 @@ mod tests {
             nac_factor: NAC_FACTOR,
             pos: &fx.pos,
             dd_q0: &dd_q0,
-            ellipsoid: fx.ellipsoid,
+            sums: fx.sums.clone(),
             lambda: LAMBDA,
         };
         let ddms = batch_gonze(&fx, &qpoints, &gonze_params(&fx, None));
@@ -1039,7 +1044,8 @@ mod tests {
             let mut dipole_dipole = vec![[0.0, 0.0]; STRIDE];
             get_derivative_recip_dipole_dipole(
                 &mut dipole_dipole,
-                &fx.ellipsoid.g_vectors(matvec_dd(&fx.reclat, q)),
+                &fx.sums.reciprocal.lattice_vectors(matvec_dd(&fx.reclat, q)),
+                &fx.sums.real,
                 NUM_PATOM,
                 matvec_dd(&fx.reclat, q),
                 (i_q == 0).then_some(direction_cart),
