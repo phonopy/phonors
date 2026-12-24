@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The functions of the NAC of Gonze and Lee no longer take `g_list`.
+  They select the reciprocal lattice vectors G of the dipole-dipole sum
+  for each q-point, as those for which
+  exp(-(q+G).eps.(q+G) / (4 lambda^2)) is larger than 1e-16, where eps is
+  the dielectric constant.  The dipole-dipole part is then periodic in q
+  up to a phase factor.  With one list used at all the q-points it was
+  not, and the frequencies at symmetrically equivalent q-points differed.
+  The functions are `recip_dipole_dipole_q0`, `recip_dipole_dipole`,
+  `derivative_recip_dipole_dipole`,
+  `dynamical_matrices_at_qpoints_gonze`,
+  `dynamical_matrices_at_gridpoints_gonze` and
+  `derivative_dynmats_at_qpoints_gonze`.  The first three also take
+  `reciprocal_lattice` after `dielectric`.  Calls written for
+  phonors 0.9 raise `TypeError`.
+
 ## [0.9.1] - 2026-12-23
 
 ### Added
