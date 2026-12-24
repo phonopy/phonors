@@ -528,6 +528,7 @@ name = "phonors"
 version = "0.9.1"
 dependencies = [
  "faer",
+ "libm",
  "numpy",
  "pyo3",
  "rayon",

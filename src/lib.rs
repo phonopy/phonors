@@ -17,6 +17,7 @@ mod collision_matrix;
 mod common;
 mod derivative_dynmat;
 mod diagonalize;
+mod dipole_dipole;
 mod dynmat;
 mod fc2;
 mod fc3;
@@ -1243,35 +1244,42 @@ fn py_charge_sum<'py>(
     Ok(())
 }
 
-/// Selection of the reciprocal lattice vectors of the Gonze-Lee NAC, with
-/// an error message for invalid input.
-fn g_vector_ellipsoid(
+/// Terms of the dipole-dipole part of the Gonze-Lee NAC, with an error
+/// message for invalid input.
+fn dipole_dipole_sums(
+    py: Python<'_>,
     reciprocal_lattice: &[[f64; 3]; 3],
     dielectric: &[[f64; 3]; 3],
+    born: &[[[f64; 3]; 3]],
+    pos: &[[f64; 3]],
     lambda: f64,
-) -> PyResult<dynmat::GVectorEllipsoid> {
-    dynmat::GVectorEllipsoid::new(reciprocal_lattice, dielectric, lambda).ok_or_else(|| {
+) -> PyResult<dipole_dipole::DipoleDipoleSums> {
+    py.detach(|| {
+        dipole_dipole::DipoleDipoleSums::new(reciprocal_lattice, dielectric, born, pos, lambda)
+    })
+    .ok_or_else(|| {
         PyValueError::new_err(
             "lambda must be nonzero and finite, dielectric must be \
-                 positive definite, and the reciprocal lattice must not be singular",
+             positive definite, and the reciprocal lattice must not be singular",
         )
     })
 }
 
-/// Build the q=0 reciprocal dipole-dipole correction.
+/// Build the q=0 correction of the dipole-dipole part of the Gonze-Lee
+/// NAC.
 ///
 /// Writes into ``dd_q0`` (complex128, shape ``(num_patom, 3, 3)``).
 /// ``born`` is ``(num_patom, 3, 3)``, ``dielectric`` is ``(3, 3)``,
 /// ``reciprocal_lattice`` is ``(3, 3)`` with the basis vectors in
 /// columns, ``pos`` is ``(num_patom, 3)`` cartesian positions.
 ///
-/// ``lambda`` is the Ewald parameter.  The sum is over the reciprocal
-/// lattice vectors G for which
-/// exp(-(q+G).dielectric.(q+G) / (4 lambda^2)) is larger than 1e-16,
-/// with q = 0 here.  They are selected for each q-point in this function
-/// and in the other functions of the Gonze-Lee NAC, to which the same
-/// ``lambda`` must be given.  The wave vectors do not include the factor
-/// 2 pi.
+/// ``lambda`` is the Ewald parameter.  This function and the other
+/// functions of the Gonze-Lee NAC calculate both the sum over the
+/// reciprocal lattice vectors and the sum over the lattice vectors, so
+/// that the result does not depend on ``lambda``.  The terms larger than
+/// 1e-16 in the exponential function are included, and they are selected
+/// in the functions.  The same ``lambda`` must be given to all of them.
+/// The definition is in `src/dipole_dipole.rs`.
 ///
 /// The |K|=0 threshold is the algorithmic constant `Q2_ZERO_TOLERANCE`
 /// (in `dynmat.rs`); it is not exposed because no caller varies it.
@@ -1303,7 +1311,7 @@ fn py_recip_dipole_dipole_q0<'py>(
     }
 
     let diel = mat3_f(&dielectric)?;
-    let ellipsoid = g_vector_ellipsoid(&mat3_f(&reciprocal_lattice)?, &diel, lambda)?;
+    let rec = mat3_f(&reciprocal_lattice)?;
 
     let pos_flat = c_slice(&pos, "pos must be C-contiguous")?;
     let pos_slice: &[[f64; 3]] = group_as_array(pos_flat);
@@ -1311,28 +1319,30 @@ fn py_recip_dipole_dipole_q0<'py>(
     let born_flat = c_slice(&born, "born must be C-contiguous")?;
     let born_slice: &[[[f64; 3]; 3]] = group_as_array_2d::<f64, 3, 3>(born_flat);
 
+    let sums = dipole_dipole_sums(py, &rec, &diel, born_slice, pos_slice, lambda)?;
+
     let dd_slice = c_slice_mut(&mut dd_q0, "dd_q0 must be C-contiguous")?;
     let dd_cmplx = complex_as_cmplx_mut(dd_slice);
 
     py.detach(|| {
-        let g_list = ellipsoid.g_vectors([0.0; 3]);
+        let g_list = sums.reciprocal.lattice_vectors([0.0; 3]);
         dynmat::get_recip_dipole_dipole_q0(
-            dd_cmplx, &g_list, num_patom, born_slice, &diel, pos_slice, lambda,
+            dd_cmplx, &g_list, &sums.real, num_patom, born_slice, &diel, pos_slice, lambda,
         );
     });
 
     Ok(())
 }
 
-/// Build the Gonze-Lee reciprocal dipole-dipole correction at q.
+/// Build the dipole-dipole part of the Gonze-Lee NAC at q.
 ///
 /// Writes into ``dd`` (complex128, shape ``(num_patom, 3, num_patom, 3)``).
 /// ``dd_q0`` (complex128, shape ``(num_patom, 3, 3)``) is the q=0
 /// correction subtracted on the diagonal blocks.  ``q_direction_cart``
 /// is a 3-vector or ``None`` (use ``None`` when q is non-zero).
-/// ``factor`` is ``4*pi/V * unit_conversion``.  The
-/// reciprocal lattice vectors to sum over are selected as in
-/// ``recip_dipole_dipole_q0``.
+/// ``factor`` is ``4*pi/V * unit_conversion``.  Both the sum
+/// over the reciprocal lattice vectors and that over the lattice vectors
+/// are included, as in ``recip_dipole_dipole_q0``.
 #[pyfunction]
 #[pyo3(name = "recip_dipole_dipole")]
 #[pyo3(signature = (dd, dd_q0, q_cart, born, dielectric, reciprocal_lattice, pos, factor, lambda_, q_direction_cart=None))]
@@ -1374,7 +1384,7 @@ fn py_recip_dipole_dipole<'py>(
     }
 
     let diel = mat3_f(&dielectric)?;
-    let ellipsoid = g_vector_ellipsoid(&mat3_f(&reciprocal_lattice)?, &diel, lambda_)?;
+    let rec = mat3_f(&reciprocal_lattice)?;
 
     let q_view = q_cart.as_array();
     let q3 = [q_view[0], q_view[1], q_view[2]];
@@ -1399,6 +1409,8 @@ fn py_recip_dipole_dipole<'py>(
     let born_flat = c_slice(&born, "born must be C-contiguous")?;
     let born_slice: &[[[f64; 3]; 3]] = group_as_array_2d::<f64, 3, 3>(born_flat);
 
+    let sums = dipole_dipole_sums(py, &rec, &diel, born_slice, pos_slice, lambda_)?;
+
     let dd_q0_flat = c_slice(&dd_q0, "dd_q0 must be C-contiguous")?;
     let dd_q0_cmplx: &[Cmplx] = {
         let n = dd_q0_flat.len();
@@ -1410,11 +1422,12 @@ fn py_recip_dipole_dipole<'py>(
     let dd_cmplx = complex_as_cmplx_mut(dd_slice);
 
     py.detach(|| {
-        let g_list = ellipsoid.g_vectors(q3);
+        let g_list = sums.reciprocal.lattice_vectors(q3);
         dynmat::get_recip_dipole_dipole(
             dd_cmplx,
             dd_q0_cmplx,
             &g_list,
+            &sums.real,
             num_patom,
             q3,
             qd,
@@ -1464,7 +1477,7 @@ fn py_derivative_recip_dipole_dipole<'py>(
     }
 
     let diel = mat3_f(&dielectric)?;
-    let ellipsoid = g_vector_ellipsoid(&mat3_f(&reciprocal_lattice)?, &diel, lambda_)?;
+    let rec = mat3_f(&reciprocal_lattice)?;
 
     let q_view = q_cart.as_array();
     let q3 = [q_view[0], q_view[1], q_view[2]];
@@ -1489,13 +1502,16 @@ fn py_derivative_recip_dipole_dipole<'py>(
     let born_flat = c_slice(&born, "born must be C-contiguous")?;
     let born_slice: &[[[f64; 3]; 3]] = group_as_array_2d::<f64, 3, 3>(born_flat);
 
+    let sums = dipole_dipole_sums(py, &rec, &diel, born_slice, pos_slice, lambda_)?;
+
     let dd_slice = c_slice_mut(&mut dd, "dd must be C-contiguous")?;
     let dd_cmplx = complex_as_cmplx_mut(dd_slice);
 
     py.detach(|| {
-        let g_list = ellipsoid.g_vectors(q3);
+        let g_list = sums.reciprocal.lattice_vectors(q3);
         dynmat::get_derivative_recip_dipole_dipole(
-            dd_cmplx, &g_list, num_patom, q3, qd, born_slice, &diel, pos_slice, factor, lambda_,
+            dd_cmplx, &g_list, &sums.real, num_patom, q3, qd, born_slice, &diel, pos_slice, factor,
+            lambda_,
         );
     });
 
@@ -1792,8 +1808,6 @@ fn py_dynamical_matrices_at_gridpoints_gonze<'py>(
     let pos_flat = c_slice(&pos, "pos must be C-contiguous")?;
     let pos_slice: &[[f64; 3]] = group_as_array(pos_flat);
 
-    let ellipsoid = g_vector_ellipsoid(&rec, &diel, lambda_)?;
-
     let dd_q0_flat = c_slice(&dd_q0, "dd_q0 must be C-contiguous")?;
     let dd_q0_cmplx: &[Cmplx] = {
         let n = dd_q0_flat.len();
@@ -1801,6 +1815,7 @@ fn py_dynamical_matrices_at_gridpoints_gonze<'py>(
         unsafe { std::slice::from_raw_parts(ptr, n) }
     };
 
+    let sums = dipole_dipole_sums(py, &rec, &diel, born_slice, pos_slice, lambda_)?;
     let gonze = dynmat::GonzeNacParams {
         born: born_slice,
         dielectric: diel,
@@ -1809,7 +1824,7 @@ fn py_dynamical_matrices_at_gridpoints_gonze<'py>(
         nac_factor,
         pos: pos_slice,
         dd_q0: dd_q0_cmplx,
-        ellipsoid,
+        sums,
         lambda: lambda_,
     };
 
@@ -2079,7 +2094,6 @@ fn py_dynamical_matrices_at_qpoints_gonze<'py>(
         let ptr = dd_flat.as_ptr() as *const Cmplx;
         unsafe { std::slice::from_raw_parts(ptr, n) }
     };
-    let ellipsoid = g_vector_ellipsoid(&rec, &diel, lambda_)?;
 
     let qd_dir: Option<[f64; 3]> = match q_direction.as_ref() {
         None => None,
@@ -2092,6 +2106,7 @@ fn py_dynamical_matrices_at_qpoints_gonze<'py>(
         }
     };
 
+    let sums = dipole_dipole_sums(py, &rec, &diel, born_slice, pos_slice, lambda_)?;
     let gonze = dynmat::GonzeNacParams {
         born: born_slice,
         dielectric: diel,
@@ -2100,7 +2115,7 @@ fn py_dynamical_matrices_at_qpoints_gonze<'py>(
         nac_factor,
         pos: pos_slice,
         dd_q0: dd_cmplx,
-        ellipsoid,
+        sums,
         lambda: lambda_,
     };
 
@@ -2472,7 +2487,7 @@ fn py_derivative_dynmats_at_qpoints<'py>(
 /// q-points in parallel over the q-points (Gonze-Lee NAC path).
 ///
 /// ``fc`` are the short-range force constants.  At each q-point, the
-/// derivative of the reciprocal dipole-dipole sum, which is that of
+/// derivative of the dipole-dipole part, which is that of
 /// ``derivative_recip_dipole_dipole`` divided by ``sqrt(m_i m_j)``, is
 /// added to the derivative of the short-range part, and every element
 /// of each ``(num_band, num_band)`` matrix is Hermitian symmetrized.
@@ -2531,13 +2546,22 @@ fn py_derivative_dynmats_at_qpoints_gonze<'py>(
     }
 
     let dielectric = mat3_f(&dielectric)?;
+    let born_slice = group_as_array_2d::<f64, 3, 3>(c_slice(&born, "born must be C-contiguous")?);
+    let pos_slice = group_as_array(c_slice(&pos, "pos must be C-contiguous")?);
     let gonze = derivative_dynmat::DerivativeGonzeParams {
-        born: group_as_array_2d::<f64, 3, 3>(c_slice(&born, "born must be C-contiguous")?),
+        born: born_slice,
         dielectric,
         q_direction: optional_vec3(q_direction.as_ref(), "q_direction must have shape (3,)")?,
         nac_factor,
-        pos: group_as_array(c_slice(&pos, "pos must be C-contiguous")?),
-        ellipsoid: g_vector_ellipsoid(&input.reclat, &dielectric, lambda_)?,
+        pos: pos_slice,
+        sums: dipole_dipole_sums(
+            py,
+            &input.reclat,
+            &dielectric,
+            born_slice,
+            pos_slice,
+            lambda_,
+        )?,
         lambda: lambda_,
     };
 
