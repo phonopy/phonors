@@ -2149,7 +2149,8 @@ fn py_dynamical_matrices_at_qpoints_gonze<'py>(
 /// is float64 with shape ``(num_patom or num_satom, num_satom, 3, 3)``;
 /// ``fc_row_map`` is ``primitive.p2s_map`` for full fc and
 /// ``arange(num_patom)`` for compact fc.  Wang-NAC contributions are
-/// added when ``born`` and ``dielectric`` are provided.
+/// added when ``born`` and ``dielectric`` are provided.  Each
+/// ``(num_band, num_band)`` matrix is Hermitian symmetrized.
 #[pyfunction]
 #[pyo3(name = "derivative_dynmat_at_q")]
 #[pyo3(signature = (
@@ -2397,9 +2398,7 @@ fn optional_vec3(
 /// ``derivative_dynmat_at_q``.
 ///
 /// Unlike ``derivative_dynmat_at_q``, the Wang-NAC terms are left out
-/// at a q-point at Gamma unless ``q_direction`` is given, and every
-/// element of each ``(num_band, num_band)`` matrix is Hermitian
-/// symmetrized.
+/// at a q-point at Gamma unless ``q_direction`` is given.
 #[pyfunction]
 #[pyo3(name = "derivative_dynmats_at_qpoints")]
 #[pyo3(signature = (

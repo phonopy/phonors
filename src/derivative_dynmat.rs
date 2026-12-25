@@ -62,7 +62,11 @@ impl<T> SyncMutPtr<T> {
 }
 
 /// Build the derivative of the dynamical matrix at a single q-point.
-/// Mirrors `ddm_get_derivative_dynmat_at_q` in `c/derivative_dynmat.c`.
+/// Mirrors `ddm_get_derivative_dynmat_at_q` in `c/derivative_dynmat.c`,
+/// except that every element of each slab is Hermitian symmetrized.  The
+/// C function leaves the elements whose two band indices are both smaller
+/// than the index of the derivative direction as computed, which are not
+/// Hermitian when the force constants are not symmetric.
 ///
 /// `ddm` (output, in/out) has length `3 * num_band^2` packed in C
 /// order with `num_band = num_patom * 3`; the leading axis is the
@@ -150,22 +154,8 @@ pub fn derivative_dynmat_at_q(
         }
     });
 
-    // Hermitian symmetrization of the 3 slabs.  Mirrors the C loop
-    // bounds verbatim (`j` starts at `i`, where `i` is the derivative
-    // direction and `j` is a band index -- preserved as-is for parity).
-    for d in 0..3 {
-        for j in d..num_band {
-            for k in 0..num_band {
-                let adrs = d * num_band * num_band + j * num_band + k;
-                let adrs_t = d * num_band * num_band + k * num_band + j;
-                let re = (ddm[adrs][0] + ddm[adrs_t][0]) / 2.0;
-                let im = (ddm[adrs][1] - ddm[adrs_t][1]) / 2.0;
-                ddm[adrs][0] = re;
-                ddm[adrs][1] = im;
-                ddm[adrs_t][0] = re;
-                ddm[adrs_t][1] = -im;
-            }
-        }
+    for slab in ddm.chunks_mut(num_band * num_band) {
+        make_hermitian(slab, num_band);
     }
 }
 
@@ -177,10 +167,9 @@ pub fn derivative_dynmat_at_q(
 /// overwritten, so it need not be zeroed.  The other arguments are
 /// those of `derivative_dynmat_at_q`.
 ///
-/// This differs from `derivative_dynmat_at_q` in two points.  The
-/// Wang-NAC terms are left out at a q-point at Gamma unless
-/// `q_direction` is set in `nac`.  Every element of each slab is
-/// Hermitian symmetrized.
+/// This differs from `derivative_dynmat_at_q` in that the Wang-NAC terms
+/// are left out at a q-point at Gamma unless `q_direction` is set in
+/// `nac`.
 #[allow(clippy::too_many_arguments)]
 pub fn derivative_dynmats_at_qpoints(
     ddms: &mut [Cmplx],
@@ -784,8 +773,7 @@ mod tests {
         ddms
     }
 
-    /// Single q-point kernel followed by the Hermitian symmetrization of
-    /// every element.
+    /// Result of the single q-point kernel.
     fn single(fx: &Fixture, q: Vec3D, nac: Option<&DerivativeNacParams>) -> Vec<Cmplx> {
         let mut ddm = vec![[0.0, 0.0]; STRIDE];
         derivative_dynmat_at_q(
@@ -803,9 +791,6 @@ mod tests {
             NUM_PATOM,
             NUM_SATOM,
         );
-        for slab in ddm.chunks_mut(NUM_BAND * NUM_BAND) {
-            make_hermitian(slab, NUM_BAND);
-        }
         ddm
     }
 
@@ -881,40 +866,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn batch_symmetrizes_elements_left_by_single_q_kernel() {
-        // The single q-point kernel leaves the block of the bands 0 and
-        // 1 of the third direction as computed.  With the force
-        // constants of the fixture, that block is not Hermitian, and
-        // the batch kernel makes it Hermitian.
-        let fx = fixture();
-        let q = QPOINTS[0];
-        let mut unsymmetrized = vec![[0.0, 0.0]; STRIDE];
-        derivative_dynmat_at_q(
-            &mut unsymmetrized,
-            &fx.fc,
-            q,
-            &fx.lattice,
-            &fx.reclat,
-            &fx.svecs,
-            &fx.multi,
-            &fx.mass,
-            &fx.s2p_map,
-            &fx.p2s_map,
-            None,
-            NUM_PATOM,
-            NUM_SATOM,
-        );
-        let slab = 2 * NUM_BAND * NUM_BAND;
-        let upper = unsymmetrized[slab + 1];
-        let lower = unsymmetrized[slab + NUM_BAND];
-        assert!((upper[0] - lower[0]).abs() > 1e-3);
+    /// Largest |D_jk - conj(D_kj)| of one slab.
+    fn hermiticity_error(slab: &[Cmplx]) -> f64 {
+        let mut error = 0.0f64;
+        for j in 0..NUM_BAND {
+            for k in 0..NUM_BAND {
+                let elem = slab[j * NUM_BAND + k];
+                let transposed = slab[k * NUM_BAND + j];
+                error = error
+                    .max((elem[0] - transposed[0]).abs())
+                    .max((elem[1] + transposed[1]).abs());
+            }
+        }
+        error
+    }
 
-        let ddms = batch(&fx, &[q], None);
-        let upper = ddms[slab + 1];
-        let lower = ddms[slab + NUM_BAND];
-        assert!((upper[0] - lower[0]).abs() < 1e-14);
-        assert!((upper[1] + lower[1]).abs() < 1e-14);
+    #[test]
+    fn single_q_kernel_is_hermitian_for_asymmetric_force_constants() {
+        let fx = fixture();
+        let nacs = [None, Some(nac_params(&fx, None))];
+        for nac in &nacs {
+            for q in QPOINTS {
+                // The force constants of the fixture are not symmetric, so
+                // that no slab is Hermitian before the symmetrization.
+                let mut unsymmetrized = vec![[0.0, 0.0]; STRIDE];
+                fill_derivative_dynmat_at_q(
+                    &mut unsymmetrized,
+                    &fx.fc,
+                    q,
+                    &fx.lattice,
+                    &fx.reclat,
+                    &fx.svecs,
+                    &fx.multi,
+                    &fx.mass,
+                    &fx.s2p_map,
+                    &fx.p2s_map,
+                    nac.as_ref(),
+                    NUM_PATOM,
+                    NUM_SATOM,
+                );
+                for slab in unsymmetrized.chunks(NUM_BAND * NUM_BAND) {
+                    assert!(hermiticity_error(slab) > 1e-3);
+                }
+                for slab in single(&fx, q, nac.as_ref()).chunks(NUM_BAND * NUM_BAND) {
+                    assert_eq!(hermiticity_error(slab), 0.0);
+                }
+            }
+        }
     }
 
     #[test]
