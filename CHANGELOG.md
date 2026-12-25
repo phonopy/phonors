@@ -7,22 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
 ### Changed
-- The sum over the reciprocal lattice vectors in the NAC of Gonze and Lee
-  is faster for primitive cells with many atoms.  The phase factors are
-  calculated for each atom instead of each pair of atoms.  The results
-  are the same within the rounding errors.
-- The functions of the NAC of Gonze and Lee include the sum over the
-  lattice vectors in real space, in addition to the sum over the
-  reciprocal lattice vectors.  The dipole-dipole part then does not
-  depend on lambda, which determines only the numbers of the terms of the
-  two sums.  Without the sum in real space, an error remained when lambda
-  was small for the size of the primitive cell.  The arguments are the
-  same, and the definition is in `src/dipole_dipole.rs`.  `libm` is added
-  to the dependencies for the complementary error function.
-- The functions of the NAC of Gonze and Lee no longer take `g_list`.
-  They select the reciprocal lattice vectors G of the dipole-dipole sum
-  for each q-point, as those for which
+- **Breaking.** The functions of the NAC of Gonze and Lee no longer take
+  `g_list`.  They select the reciprocal lattice vectors G of the
+  dipole-dipole sum for each q-point, as those for which
   exp(-(q+G).eps.(q+G) / (4 lambda^2)) is larger than 1e-16, where eps is
   the dielectric constant.  The dipole-dipole part is then periodic in q
   up to a phase factor.  With one list used at all the q-points it was
@@ -34,6 +24,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `derivative_dynmats_at_qpoints_gonze`.  The first three also take
   `reciprocal_lattice` after `dielectric`.  Calls written for
   phonors 0.9 raise `TypeError`.
+- These functions include the sum over the lattice vectors in real space,
+  in addition to the sum over the reciprocal lattice vectors.  The
+  dipole-dipole part then does not depend on lambda, which determines only
+  the numbers of the terms of the two sums.  Without the sum in real
+  space, an error remained when lambda was small for the size of the
+  primitive cell.  The short-range force constants and `dd_q0` calculated
+  with phonors 0.9 cannot be used with this version.  The definition is
+  in `src/dipole_dipole.rs`.  `libm` is added to the dependencies for the
+  complementary error function.
+- The sum over the reciprocal lattice vectors is faster for primitive
+  cells with many atoms.  The phase factors are calculated for each atom
+  instead of each pair of atoms.
 - The `numpy` and `pyo3` crates are updated to 0.30.  Rust 1.101.0 stops
   with an internal error when it compiles the `numpy` crate 0.28 for
   Windows on x86_64.
@@ -207,7 +209,8 @@ Initial public release.  Provides the Rust kernel set used by
 `abi3-py310` wheels for Linux x86_64 / aarch64, macOS x86_64 /
 arm64, and Windows x86_64.
 
-[Unreleased]: https://github.com/phonopy/phonors/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/phonopy/phonors/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/phonopy/phonors/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/phonopy/phonors/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/phonopy/phonors/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/phonopy/phonors/compare/v0.7.0...v0.8.0
