@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reciprocal_lattice` after `dielectric`.  Calls written for
   phonors 0.9 raise `TypeError`.
 
+### Fixed
+- `derivative_dynmat_at_q` makes every element of the derivative of the
+  dynamical matrix Hermitian.  The elements whose two band indices are
+  both smaller than the index of the derivative direction were left as
+  computed.  The results change only when the force constants are not
+  symmetric, and then agree with those of
+  `derivative_dynmats_at_qpoints`.
+
 ## [0.9.1] - 2026-12-23
 
 ### Added
