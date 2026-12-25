@@ -16,10 +16,11 @@ use rayon::prelude::*;
 
 use crate::common::{matvec_dd, Cmplx, MatD, Vec3D};
 use crate::dipole_dipole::DipoleDipoleSums;
-use crate::dynmat::{get_derivative_recip_dipole_dipole, make_hermitian};
+use crate::dynmat::{get_derivative_recip_dipole_dipole, make_hermitian, wang_nac_wave_vector};
 
 /// Wang-NAC inputs for the derivative-of-dynmat path.  When the
-/// caller wants no NAC, pass `None`.
+/// caller wants no NAC, pass `None`.  `q_direction` is in reduced
+/// coordinates and is used only at the Gamma point.
 pub struct DerivativeNacParams<'a> {
     pub born: &'a [[[f64; 3]; 3]],
     pub dielectric: MatD,
@@ -66,7 +67,9 @@ impl<T> SyncMutPtr<T> {
 /// except that every element of each slab is Hermitian symmetrized.  The
 /// C function leaves the elements whose two band indices are both smaller
 /// than the index of the derivative direction as computed, which are not
-/// Hermitian when the force constants are not symmetric.
+/// Hermitian when the force constants are not symmetric.  The C function
+/// also uses the q-direction of the NAC at every q-point, and not only at
+/// the Gamma point.
 ///
 /// `ddm` (output, in/out) has length `3 * num_band^2` packed in C
 /// order with `num_band = num_patom * 3`; the leading axis is the
@@ -110,7 +113,7 @@ pub fn derivative_dynmat_at_q(
 
     // The NAC terms are computed once per call, since they do not depend
     // on the pair of atoms.
-    let nac_terms = nac.map(|p| nac_terms_at_q(q, reclat, mass, p, num_patom, num_satom));
+    let nac_terms = nac.and_then(|p| nac_terms_at_q(q, reclat, mass, p, num_patom, num_satom));
 
     let n_pair = num_patom * num_patom;
     let ddm_ptr = SyncMutPtr(ddm.as_mut_ptr());
@@ -166,10 +169,6 @@ pub fn derivative_dynmat_at_q(
 /// order as `[q-point, derivative_direction, band, band]`.  It is
 /// overwritten, so it need not be zeroed.  The other arguments are
 /// those of `derivative_dynmat_at_q`.
-///
-/// This differs from `derivative_dynmat_at_q` in that the Wang-NAC terms
-/// are left out at a q-point at Gamma unless `q_direction` is set in
-/// `nac`.
 #[allow(clippy::too_many_arguments)]
 pub fn derivative_dynmats_at_qpoints(
     ddms: &mut [Cmplx],
@@ -195,10 +194,8 @@ pub fn derivative_dynmats_at_qpoints(
     ddms.par_chunks_mut(stride)
         .zip(qpoints.par_iter())
         .for_each(|(ddm, &q)| {
-            let nac_at_q =
-                nac.filter(|p| p.q_direction.is_some() || !is_at_gamma(matvec_dd(reclat, q)));
             fill_derivative_dynmat_at_q(
-                ddm, fc, q, lattice, reclat, svecs, multi, mass, s2p_map, fc_row_map, nac_at_q,
+                ddm, fc, q, lattice, reclat, svecs, multi, mass, s2p_map, fc_row_map, nac,
                 num_patom, num_satom,
             );
             for slab in ddm.chunks_mut(num_band * num_band) {
@@ -318,7 +315,7 @@ fn fill_derivative_dynmat_at_q(
     num_satom: usize,
 ) {
     let num_band = num_patom * 3;
-    let nac_terms = nac.map(|p| nac_terms_at_q(q, reclat, mass, p, num_patom, num_satom));
+    let nac_terms = nac.and_then(|p| nac_terms_at_q(q, reclat, mass, p, num_patom, num_satom));
     for i in 0..num_patom {
         for j in 0..num_patom {
             let (ddm_real, ddm_imag) = derivative_block_of_pair(
@@ -359,6 +356,8 @@ struct NacTerms {
     ddnac: Vec<f64>,
 }
 
+/// Return `None` when the terms are left out, which is at the Gamma point
+/// without the q-direction.
 fn nac_terms_at_q(
     q: Vec3D,
     reclat: &MatD,
@@ -366,7 +365,9 @@ fn nac_terms_at_q(
     params: &DerivativeNacParams,
     num_patom: usize,
     num_satom: usize,
-) -> NacTerms {
+) -> Option<NacTerms> {
+    let at_gamma = is_at_gamma(matvec_dd(reclat, q));
+    let wave_vector = wang_nac_wave_vector(q, at_gamma, params.q_direction)?;
     let nac_pref = (params.nac_factor * num_patom as f64) / num_satom as f64;
     let mut ddnac = vec![0.0; num_patom * num_patom * 27];
     let mut dnac = vec![0.0; num_patom * num_patom * 9];
@@ -376,13 +377,12 @@ fn nac_terms_at_q(
         num_patom,
         reclat,
         mass,
-        q,
+        wave_vector,
         params.born,
         &params.dielectric,
-        params.q_direction,
         nac_pref,
     );
-    NacTerms { dnac, ddnac }
+    Some(NacTerms { dnac, ddnac })
 }
 
 /// Derivative of the 3x3 block of the dynamical matrix of the pair of
@@ -478,7 +478,8 @@ fn derivative_block_of_pair(
 
 /// Build the NAC dipole-derivative tensors `ddnac` and `dnac`.
 /// Mirrors the file-static `get_derivative_nac` in
-/// `c/derivative_dynmat.c`.
+/// `c/derivative_dynmat.c`.  `wave_vector` is that given by
+/// `wang_nac_wave_vector`.
 ///
 /// `D_nac = factor * A B / C`, `dD_nac = factor * D_nac * (A'/A + B'/B - C'/C)`.
 #[allow(clippy::too_many_arguments)]
@@ -488,19 +489,12 @@ fn get_derivative_nac(
     num_patom: usize,
     reclat: &MatD,
     mass: &[f64],
-    q: Vec3D,
+    wave_vector: Vec3D,
     born: &[[[f64; 3]; 3]],
     dielectric: &MatD,
-    q_direction: Option<Vec3D>,
     factor: f64,
 ) {
-    let q_for_cart = q_direction.unwrap_or(q);
-    let mut q_cart = [0.0f64; 3];
-    for i in 0..3 {
-        for jj in 0..3 {
-            q_cart[i] += reclat[i][jj] * q_for_cart[jj];
-        }
-    }
+    let q_cart = matvec_dd(reclat, wave_vector);
     let c = get_c(q_cart, dielectric);
 
     for i in 0..num_patom {
@@ -853,14 +847,15 @@ mod tests {
     #[test]
     fn batch_matches_single_q_kernel() {
         let fx = fixture();
+        let qpoints = [[0.0, 0.0, 0.0], QPOINTS[0], QPOINTS[1], QPOINTS[2]];
         let nacs = [
             None,
             Some(nac_params(&fx, None)),
             Some(nac_params(&fx, Some([0.3, -0.1, 0.2]))),
         ];
         for nac in &nacs {
-            let ddms = batch(&fx, &QPOINTS, nac.as_ref());
-            for (ddm, &q) in ddms.chunks(STRIDE).zip(QPOINTS.iter()) {
+            let ddms = batch(&fx, &qpoints, nac.as_ref());
+            for (ddm, &q) in ddms.chunks(STRIDE).zip(qpoints.iter()) {
                 assert_close(ddm, &single(&fx, q, nac.as_ref()), 1e-12);
             }
         }
@@ -970,6 +965,22 @@ mod tests {
             .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
             .fold(0.0, f64::max);
         assert!(difference > 1e-3);
+    }
+
+    #[test]
+    fn wang_nac_uses_q_direction_only_at_gamma() {
+        let mut fx = fixture();
+        let direction = [0.3, -0.1, 0.2];
+        let without = batch(&fx, &QPOINTS, Some(&nac_params(&fx, None)));
+        let with = batch(&fx, &QPOINTS, Some(&nac_params(&fx, Some(direction))));
+        assert_eq!(with, without);
+
+        // When the shortest vectors are zero, the derivative depends on q
+        // only by the NAC terms.
+        fx.svecs.fill([0.0; 3]);
+        let at_gamma = batch(&fx, &[[0.0; 3]], Some(&nac_params(&fx, Some(direction))));
+        let limit = batch(&fx, &[direction], Some(&nac_params(&fx, None)));
+        assert_close(&at_gamma, &limit, 1e-14);
     }
 
     #[test]
