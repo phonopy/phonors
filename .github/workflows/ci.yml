@@ -29,3 +29,23 @@ jobs:
           PYO3_PYTHON: ${{ env.pythonLocation }}/bin/python
           LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
         run: cargo test --no-default-features
+
+  windows:
+    # The wheels for Windows are otherwise built only at a release.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build wheel
+        run: |
+          python -m pip install "maturin>=1.7,<2.0"
+          maturin build --release --locked --out dist
+      - name: Install and import wheel
+        run: |
+          python -m pip install --no-index --find-links dist phonors
+          python -c "import phonors"

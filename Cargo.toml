@@ -2,7 +2,7 @@
 name = "phonors"
 version = "0.9.1"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.85"
 description = "Rust kernels for phonopy and phono3py"
 license = "BSD-3-Clause"
 repository = "https://github.com/phonopy/phonors"
@@ -20,8 +20,8 @@ default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-pyo3 = { version = "0.28", features = ["abi3-py310"] }
-numpy = "0.28"
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+numpy = "0.30"
 rayon = "1"
 libm = "0.2"
 faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
