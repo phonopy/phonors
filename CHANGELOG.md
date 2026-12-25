@@ -34,6 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `derivative_dynmats_at_qpoints_gonze`.  The first three also take
   `reciprocal_lattice` after `dielectric`.  Calls written for
   phonors 0.9 raise `TypeError`.
+- The `numpy` and `pyo3` crates are updated to 0.30.  Rust 1.101.0 stops
+  with an internal error when it compiles the `numpy` crate 0.28 for
+  Windows on x86_64.
+- The minimum version of Rust is 1.85.  The value in `Cargo.toml` was
+  1.75, which was already too old for the dependencies.
 
 ### Fixed
 - `derivative_dynmat_at_q` makes every element of the derivative of the
