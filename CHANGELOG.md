@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   computed.  The results change only when the force constants are not
   symmetric, and then agree with those of
   `derivative_dynmats_at_qpoints`.
+- The functions of the NAC of Wang et al. use `q_direction` only at the
+  Gamma point.  When it was given, it replaced q in the NAC terms at every
+  q-point.  The functions are `dynamical_matrices_at_qpoints`,
+  `dynamical_matrices_at_gridpoints`, `derivative_dynmat_at_q` and
+  `derivative_dynmats_at_qpoints`.
+- `derivative_dynmat_at_q` leaves out the NAC terms at the Gamma point
+  when `q_direction` is not given, as documented.  The result was not
+  finite.
 
 ## [0.9.1] - 2026-12-23
 

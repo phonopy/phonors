@@ -1527,8 +1527,9 @@ fn py_derivative_recip_dipole_dipole<'py>(
 /// be strictly ascending (sorted and unique) with every entry in
 /// ``0..num_phonons``.  Pass ``born=None`` for the no-NAC path;
 /// otherwise ``dielectric`` and ``reciprocal_lattice`` must also be
-/// provided.  ``q_direction`` selects the Gamma-limit direction
-/// (fractional) and may be left ``None``.
+/// provided.  ``q_direction`` (fractional) is the direction of the limit
+/// q -> 0 and is used only at the grid address ``[0, 0, 0]``.  When it is
+/// ``None``, the NAC terms are left out there.
 #[pyfunction]
 #[pyo3(name = "dynamical_matrices_at_gridpoints")]
 #[pyo3(signature = (
@@ -1858,8 +1859,9 @@ fn py_dynamical_matrices_at_gridpoints_gonze<'py>(
 /// grid-point index.  Pass ``born=None`` for the no-NAC path; pass
 /// ``born=...`` (with ``dielectric``, ``reciprocal_lattice``,
 /// ``nac_factor``) for the Wang NAC path.  ``q_direction`` is the
-/// reduced-coordinate direction used to disambiguate the q -> 0 limit
-/// when needed.
+/// direction of the limit q -> 0 in reduced coordinates and is used only
+/// at the Gamma point.  When it is ``None``, the NAC terms are left out
+/// there.
 #[pyfunction]
 #[pyo3(name = "dynamical_matrices_at_qpoints")]
 #[pyo3(signature = (
@@ -2149,8 +2151,11 @@ fn py_dynamical_matrices_at_qpoints_gonze<'py>(
 /// is float64 with shape ``(num_patom or num_satom, num_satom, 3, 3)``;
 /// ``fc_row_map`` is ``primitive.p2s_map`` for full fc and
 /// ``arange(num_patom)`` for compact fc.  Wang-NAC contributions are
-/// added when ``born`` and ``dielectric`` are provided.  Each
-/// ``(num_band, num_band)`` matrix is Hermitian symmetrized.
+/// added when ``born`` and ``dielectric`` are provided.  ``q_direction``
+/// is the direction of the limit q -> 0 in reduced coordinates and is
+/// used only at the Gamma point.  When it is ``None``, the NAC terms are
+/// left out there.  Each ``(num_band, num_band)`` matrix is Hermitian
+/// symmetrized.
 #[pyfunction]
 #[pyo3(name = "derivative_dynmat_at_q")]
 #[pyo3(signature = (
@@ -2396,9 +2401,6 @@ fn optional_vec3(
 /// zeroed.  ``qpoints`` is float64 with shape ``(n_q, 3)`` in reduced
 /// coordinates.  The other arguments are those of
 /// ``derivative_dynmat_at_q``.
-///
-/// Unlike ``derivative_dynmat_at_q``, the Wang-NAC terms are left out
-/// at a q-point at Gamma unless ``q_direction`` is given.
 #[pyfunction]
 #[pyo3(name = "derivative_dynmats_at_qpoints")]
 #[pyo3(signature = (
