@@ -35,7 +35,7 @@ pub struct AtomTriplets<'a> {
 }
 
 /// Summed phase factor over the multiplicity of a single (satom, patom) pair.
-fn get_phase_factor(q: Vec3D, svecs: &[Vec3D], multi: [i64; 2]) -> Cmplx {
+pub(crate) fn get_phase_factor(q: Vec3D, svecs: &[Vec3D], multi: [i64; 2]) -> Cmplx {
     let count = multi[0] as usize;
     let base = multi[1] as usize;
     let mut sum_real = 0.0;

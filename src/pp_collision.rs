@@ -14,8 +14,9 @@ use rayon::prelude::*;
 
 use crate::bzgrid::{BzGridError, BzGridView};
 use crate::common::{Cmplx, Vec3I};
+use crate::fc3_fourier::Fc3AtQ0;
 use crate::imag_self_energy::imag_self_energy_at_triplet;
-use crate::interaction::{get_interaction_at_triplet, InteractionScratch};
+use crate::interaction::{compute_q_vecs, get_interaction_at_triplet, InteractionScratch};
 use crate::real_to_reciprocal::AtomTriplets;
 use crate::triplet::{is_n, set_relative_grid_address};
 use crate::triplet_iw::{
@@ -131,6 +132,7 @@ fn evaluate_collision_at_triplet(
     symmetrize_fc3_q: bool,
     cutoff_frequency: f64,
     inner_par: bool,
+    fc3_at_q0: Option<&Fc3AtQ0>,
     interaction_scratch: &mut InteractionScratch,
 ) {
     let num_band_prod = num_band0 * num_band * num_band;
@@ -154,6 +156,7 @@ fn evaluate_collision_at_triplet(
         symmetrize_fc3_q,
         cutoff_frequency,
         inner_par,
+        fc3_at_q0,
         interaction_scratch,
     );
 
@@ -259,6 +262,9 @@ fn average_weights_if_requested(
 /// integration weights of each triplet are averaged over the degenerate
 /// bands at q' and q'' before the interaction is evaluated.
 ///
+/// The transform of fc3 to reciprocal space uses `Fc3AtQ0` where it is
+/// available, and `real_to_reciprocal` otherwise.
+///
 /// Always parallelizes over triplets with rayon; per-triplet kernels
 /// run their own internal rayon loops, and rayon's work-stealing
 /// handles the nested case without oversubscribing.
@@ -296,6 +302,13 @@ pub fn get_pp_collision(
     let inner_par = num_triplets < rayon::current_num_threads();
 
     let mut ise_per_triplet = vec![0.0f64; num_triplets * per_triplet_stride];
+
+    let fc3_at_q0 = if symmetrize_fc3_q {
+        None
+    } else {
+        let [q0, _, _] = compute_q_vecs(triplets[0], bzgrid.addresses, d_diag, q_mat);
+        Fc3AtQ0::new(q0, d_diag, q_mat, fc3, is_compact_fc3, atom_triplets)
+    };
 
     let run_one = |scratch: &mut CollisionScratch,
                    (i, ise_slot): (usize, &mut [f64])|
@@ -345,6 +358,7 @@ pub fn get_pp_collision(
             symmetrize_fc3_q,
             cutoff_frequency,
             inner_par,
+            fc3_at_q0.as_ref(),
             &mut scratch.interaction,
         );
         Ok(())
@@ -373,6 +387,9 @@ pub fn get_pp_collision(
 /// the C semantics).  Otherwise the Gaussian is skipped when the
 /// integrand is outside `sigma * sigma_cutoff` from the central
 /// frequency.
+///
+/// The transform of fc3 to reciprocal space is chosen as in
+/// `get_pp_collision`.
 #[allow(clippy::too_many_arguments)]
 pub fn get_pp_collision_with_sigma(
     collisions: &mut [f64],
@@ -407,6 +424,13 @@ pub fn get_pp_collision_with_sigma(
     let inner_par = num_triplets < rayon::current_num_threads();
 
     let mut ise_per_triplet = vec![0.0f64; num_triplets * per_triplet_stride];
+
+    let fc3_at_q0 = if symmetrize_fc3_q {
+        None
+    } else {
+        let [q0, _, _] = compute_q_vecs(triplets[0], bz_grid_addresses, d_diag, q_mat);
+        Fc3AtQ0::new(q0, d_diag, q_mat, fc3, is_compact_fc3, atom_triplets)
+    };
 
     let run_one = |scratch: &mut CollisionScratch, (i, ise_slot): (usize, &mut [f64])| {
         let triplet = triplets[i];
@@ -451,6 +475,7 @@ pub fn get_pp_collision_with_sigma(
             symmetrize_fc3_q,
             cutoff_frequency,
             inner_par,
+            fc3_at_q0.as_ref(),
             &mut scratch.interaction,
         );
     };
@@ -621,6 +646,7 @@ pub fn get_pp_collision_multi_gp(
             symmetrize_fc3_q,
             cutoff_frequency,
             false, // batched outer par saturates the pool; no inner par.
+            None,
             &mut scratch.interaction,
         );
         Ok(())
@@ -768,6 +794,7 @@ pub fn get_pp_collision_with_sigma_multi_gp(
             symmetrize_fc3_q,
             cutoff_frequency,
             false,
+            None,
             &mut scratch.interaction,
         );
     };
