@@ -8,6 +8,7 @@
 use rayon::prelude::*;
 
 use crate::common::Cmplx;
+use crate::fc3_fourier::Fc3AtQ0;
 use crate::imag_self_energy::set_g_pos;
 use crate::real_to_reciprocal::{real_to_reciprocal, AtomTriplets};
 use crate::reciprocal_to_normal::{reciprocal_to_normal_squared, R2NScratch};
@@ -56,7 +57,7 @@ const INDEX_EXCHANGE: [[usize; 3]; 6] = [
 /// Compute `q_vecs[3][3]` for a triplet.  For each vertex `j`,
 /// `q_vecs[j] = Q * (address[triplet[j]] / D_diag)` where the division
 /// is element-wise and `Q` is the 3x3 integer generator matrix.
-fn compute_q_vecs(
+pub(crate) fn compute_q_vecs(
     triplet: [i64; 3],
     bz_grid_addresses: &[[i64; 3]],
     d_diag: [i64; 3],
@@ -83,6 +84,9 @@ fn compute_q_vecs(
 /// transform fc3 to reciprocal space then project onto the normal-mode
 /// basis.  Writes `fc3_normal_squared` of length `num_band0 * num_band
 /// * num_band`.
+///
+/// The transform uses `fc3_at_q0`, given with the grid address of q1,
+/// instead of `fc3` when it is given.
 #[allow(clippy::too_many_arguments)]
 fn real_to_normal(
     fc3_normal_squared: &mut [f64],
@@ -102,27 +106,32 @@ fn real_to_normal(
     num_patom: usize,
     cutoff_frequency: f64,
     inner_par: bool,
+    fc3_at_q0: Option<(&Fc3AtQ0, [i64; 3])>,
     scratch: &mut InteractionScratch,
 ) {
     let fc3_recip_len = num_patom * num_patom * num_patom * 27;
     scratch.fc3_reciprocal.resize(fc3_recip_len, [0.0, 0.0]);
-    // NOTE: always sequential.  Splitting the num_patom^3 block loop with
-    // rayon inside the nested-par call path regressed 46.92s -> 50.30s
-    // on NaMgF3 128 threads (2026-04-21); each r0_average_block chunk is
-    // too small to amortize rayon launch overhead, and the outer
-    // par_chunks_mut over triplets + reciprocal_to_normal_squared's
-    // inner par already provide enough work-stealing pool.  The
-    // real_to_reciprocal `inner_par` parameter is kept for the
-    // single-triplet Python entry (py_real_to_reciprocal), which has
-    // no outer par and genuinely benefits.
-    real_to_reciprocal(
-        &mut scratch.fc3_reciprocal,
-        &q_vecs,
-        fc3,
-        is_compact_fc3,
-        atom_triplets,
-        false,
-    );
+    if let Some((fc3_at_q0, address1)) = fc3_at_q0 {
+        fc3_at_q0.evaluate(&mut scratch.fc3_reciprocal, &q_vecs, address1);
+    } else {
+        // NOTE: always sequential.  Splitting the num_patom^3 block loop with
+        // rayon inside the nested-par call path regressed 46.92s -> 50.30s
+        // on NaMgF3 128 threads (2026-04-21); each r0_average_block chunk is
+        // too small to amortize rayon launch overhead, and the outer
+        // par_chunks_mut over triplets + reciprocal_to_normal_squared's
+        // inner par already provide enough work-stealing pool.  The
+        // real_to_reciprocal `inner_par` parameter is kept for the
+        // single-triplet Python entry (py_real_to_reciprocal), which has
+        // no outer par and genuinely benefits.
+        real_to_reciprocal(
+            &mut scratch.fc3_reciprocal,
+            &q_vecs,
+            fc3,
+            is_compact_fc3,
+            atom_triplets,
+            false,
+        );
+    }
     reciprocal_to_normal_squared(
         fc3_normal_squared,
         g_pos,
@@ -208,6 +217,7 @@ fn real_to_normal_sym_q(
             num_patom,
             cutoff_frequency,
             inner_par,
+            None,
             scratch,
         );
 
@@ -245,6 +255,9 @@ fn build_full_g_pos(num_band: usize) -> Vec<[i64; 4]> {
 }
 
 /// Per-triplet driver, dispatching to the plain or symmetrized kernel.
+///
+/// `fc3_at_q0` is used by the plain kernel only.  It must have been made
+/// for the grid point of `triplet[0]`.
 #[allow(clippy::too_many_arguments)]
 pub fn get_interaction_at_triplet(
     fc3_normal_squared: &mut [f64],
@@ -265,6 +278,7 @@ pub fn get_interaction_at_triplet(
     symmetrize_fc3_q: bool,
     cutoff_frequency: f64,
     inner_par: bool,
+    fc3_at_q0: Option<&Fc3AtQ0>,
     scratch: &mut InteractionScratch,
 ) {
     let num_patom = num_band / 3;
@@ -343,6 +357,7 @@ pub fn get_interaction_at_triplet(
             num_patom,
             cutoff_frequency,
             inner_par,
+            fc3_at_q0.map(|f| (f, bz_grid_addresses[triplet[1] as usize])),
             scratch,
         );
     }
@@ -410,6 +425,7 @@ pub fn get_interaction(
                 symmetrize_fc3_q,
                 cutoff_frequency,
                 inner_par,
+                None,
                 scratch,
             );
         });

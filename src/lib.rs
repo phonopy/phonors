@@ -21,6 +21,7 @@ mod dipole_dipole;
 mod dynmat;
 mod fc2;
 mod fc3;
+mod fc3_fourier;
 mod fc4;
 mod fourier_bins;
 mod funcs;
