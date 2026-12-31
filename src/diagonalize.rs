@@ -34,6 +34,13 @@ pub(crate) fn cmplx_as_c64(s: &[Cmplx]) -> &[c64] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const c64, s.len()) }
 }
 
+/// Mutable version of [`cmplx_as_c64`].
+#[inline]
+pub(crate) fn cmplx_as_c64_mut(s: &mut [Cmplx]) -> &mut [c64] {
+    // SAFETY: `c64` and `[f64; 2]` have identical size/alignment/layout.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut c64, s.len()) }
+}
+
 /// Per-worker reusable workspace for [`eigsh_one`], sized for an `n x n`
 /// matrix.  Allocated once per rayon worker via `for_each_init` so the
 /// faer scratch, eigenvalue diagonal, and eigenvector matrix are not

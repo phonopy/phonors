@@ -17,13 +17,8 @@ use crate::funcs::bose_einstein;
 /// the band-index mode.  Writes the positions where `g_zero[...] == 0`
 /// into `out`, preserving capacity for reuse across calls.
 ///
-/// Iteration order is `(band0, k, j)` so entries sharing the same
-/// `(band0, k)` pair are contiguous in `out`.  This lets
-/// `reciprocal_to_normal_squared` memoize the Phase 2a row-wise
-/// contraction once per `(band0, k)` group rather than per g_pos
-/// entry.  The pushed quadruple `[band0, j, k, flat_idx]` and the
-/// flat_idx layout (`band0 * num_band^2 + j * num_band + k`) are
-/// unchanged; only the visit order differs.
+/// Iteration order is `(band0, k, j)`.  The flat_idx is
+/// `band0 * num_band^2 + j * num_band + k`.
 pub(crate) fn set_g_pos(out: &mut Vec<[i64; 4]>, g_zero: &[i8], num_band0: usize, num_band: usize) {
     out.clear();
     out.reserve(g_zero.len());
@@ -45,8 +40,7 @@ pub(crate) fn set_g_pos(out: &mut Vec<[i64; 4]>, g_zero: &[i8], num_band0: usize
 /// were `(num_band0, num_band, num_band)`, matching the C layout used
 /// to index the `fc3_normal_squared` array downstream.
 ///
-/// Iteration order is `(band0, k, j)` to match `set_g_pos` (entries
-/// sharing `(band0, k)` are contiguous).
+/// Iteration order is `(band0, k, j)` to match `set_g_pos`.
 fn set_g_pos_at_frequency_point(g_zero: &[i8], num_band0: usize, num_band: usize) -> Vec<[i64; 4]> {
     let mut out = Vec::with_capacity(num_band0 * num_band * num_band);
     for b0 in 0..num_band0 {

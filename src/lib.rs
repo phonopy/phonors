@@ -2936,7 +2936,7 @@ fn py_reciprocal_to_normal_squared<'py>(
         reciprocal_to_normal::reciprocal_to_normal_squared(
             out_slice,
             g_pos_slice,
-            fc3_rec_cmplx,
+            &mut fc3_rec_cmplx.to_vec(),
             f0_slice,
             f1_slice,
             f2_slice,
