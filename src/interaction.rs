@@ -21,9 +21,10 @@ use crate::reciprocal_to_normal::{reciprocal_to_normal_squared, R2NScratch};
 #[derive(Default)]
 pub struct InteractionScratch {
     /// Atom-first reciprocal-space fc3 buffer.  Length
-    /// `num_patom^3 * 27`.  At 56 atoms this is ~76 MiB; per-triplet
-    /// re-allocation drove allocator/page-fault overhead on many-core
-    /// runs (see RUST_PORTING.md notes for Ca(BO2)2).
+    /// `num_patom^3 * 27`.  `reciprocal_to_normal_squared` overwrites
+    /// it.  At 56 atoms this is ~76 MiB; per-triplet re-allocation drove
+    /// allocator/page-fault overhead on many-core runs (see
+    /// RUST_PORTING.md notes for Ca(BO2)2).
     pub fc3_reciprocal: Vec<Cmplx>,
     /// Symmetrized 6-way path scratch: full `(num_band, num_band,
     /// num_band)` real block.  Empty unless `symmetrize_fc3_q` is set.
@@ -135,7 +136,7 @@ fn real_to_normal(
     reciprocal_to_normal_squared(
         fc3_normal_squared,
         g_pos,
-        &scratch.fc3_reciprocal,
+        &mut scratch.fc3_reciprocal,
         freqs0,
         freqs1,
         freqs2,
@@ -372,8 +373,8 @@ pub fn get_interaction_at_triplet(
 /// When `num_triplets < num_threads` the outer loop cannot saturate
 /// the thread pool, so the per-triplet kernel also enables its own
 /// inner rayon loops via `inner_par = true`.  Rayon's work-stealing
-/// scheduler bridges across-triplet granularity gaps (e.g.  Phase 1
-/// of one triplet backfills with Phase 2 of another).
+/// scheduler lets threads that have no triplet left help with the
+/// inner loops of the other triplets.
 #[allow(clippy::too_many_arguments)]
 pub fn get_interaction(
     fc3_normal_squared: &mut [f64],
