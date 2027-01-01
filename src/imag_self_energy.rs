@@ -95,7 +95,7 @@ fn set_occupations(
 /// (or shared across band0 in frequency-point mode; that's accounted
 /// for via `at_a_frequency_point`).
 #[allow(clippy::too_many_arguments)]
-pub fn imag_self_energy_at_triplet(
+fn imag_self_energy_at_triplet(
     ise_at_triplet: &mut [f64],
     num_band0: usize,
     num_band: usize,

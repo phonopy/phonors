@@ -24,8 +24,7 @@ use crate::common::{cmplx_mul, cmplx_scale, Cmplx, Vec3D, Vec3I};
 use crate::diagonalize::cmplx_as_c64;
 use crate::fc3_fourier::{expi, get_positions, Fc3AtQ0, YzBlock};
 use crate::funcs::bose_einstein;
-use crate::imag_self_energy::imag_self_energy_at_triplet;
-use crate::interaction::{compute_q_vecs, get_interaction_at_triplet, InteractionScratch};
+use crate::interaction::compute_q_vecs;
 use crate::real_to_reciprocal::AtomTriplets;
 use crate::reciprocal_to_normal::multiply;
 use crate::triplet::is_n;
@@ -60,7 +59,6 @@ pub struct CollisionData<'a> {
     /// Whether gamma is separated into those of the normal and the umklapp
     /// processes.
     pub is_n_u: bool,
-    pub symmetrize_fc3_q: bool,
     pub cutoff_frequency: f64,
 }
 
@@ -206,11 +204,7 @@ pub fn get_pp_collision(
     triplets: &[[i64; 3]],
     triplet_weights: &[i64],
 ) -> Result<(), BzGridError> {
-    let gammas = if data.symmetrize_fc3_q {
-        get_gammas_from_interaction(data, method, triplets, triplet_weights)?
-    } else {
-        get_gammas(data, method, triplets, triplet_weights)?
-    };
+    let gammas = get_gammas(data, method, triplets, triplet_weights)?;
     let size = data.temperatures_thz.len() * data.band_indices.len();
     collisions.fill(0.0);
     for (triplet, gammas) in triplets.iter().zip(gammas.chunks(size)) {
@@ -221,84 +215,6 @@ pub fn get_pp_collision(
         }
     }
     Ok(())
-}
-
-/// gamma of each triplet, `[triplet][temperature][band]`, from the interaction
-/// strength of all the bands.
-///
-/// Each thread needs arrays whose sizes are the cube of the number of bands.
-/// This is used to symmetrize fc3, and to test `get_gammas`.
-fn get_gammas_from_interaction(
-    data: &CollisionData,
-    method: &WeightMethod,
-    triplets: &[[i64; 3]],
-    triplet_weights: &[i64],
-) -> Result<Vec<f64>, BzGridError> {
-    let num_band = data.num_band();
-    let num_band0 = data.band_indices.len();
-    let size = num_band0 * num_band * num_band;
-    let stride = data.temperatures_thz.len() * num_band0;
-    let mut gammas = vec![0.0; triplets.len() * stride];
-    let compute = |(n, gammas): (usize, &mut [f64])| {
-        let triplet = triplets[n];
-        let weights = method.at_triplet(data, triplet)?;
-        let (mut g1, mut g2_3, mut g_zero) = (Vec::new(), Vec::new(), Vec::new());
-        for &band in data.band_indices {
-            let mut g = vec![0.0; 2 * num_band * num_band];
-            let mut g_zero_at_band = vec![0; num_band * num_band];
-            let f0 = data.frequencies_at(triplet[0])[band as usize];
-            weights.set_at_band(&mut g, &mut g_zero_at_band, f0, num_band);
-            g1.extend_from_slice(&g[..num_band * num_band]);
-            g2_3.extend_from_slice(&g[num_band * num_band..]);
-            g_zero.extend(g_zero_at_band);
-        }
-        let mut fc3_normal_squared = vec![0.0; size];
-        let mut scratch = InteractionScratch::new();
-        get_interaction_at_triplet(
-            &mut fc3_normal_squared,
-            &g_zero,
-            num_band0,
-            num_band,
-            data.frequencies,
-            data.eigenvectors,
-            triplet,
-            data.bz_grid_addresses,
-            data.d_diag,
-            data.q_mat,
-            data.fc3,
-            data.is_compact_fc3,
-            data.atom_triplets,
-            data.masses,
-            data.band_indices,
-            data.symmetrize_fc3_q,
-            data.cutoff_frequency,
-            triplets.len() < rayon::current_num_threads(),
-            &mut scratch,
-        );
-        for (gammas, &temperature) in gammas.chunks_mut(num_band0).zip(data.temperatures_thz) {
-            imag_self_energy_at_triplet(
-                gammas,
-                num_band0,
-                num_band,
-                &fc3_normal_squared,
-                data.frequencies,
-                triplet,
-                triplet_weights[n],
-                &g1,
-                &g2_3,
-                &scratch.g_pos,
-                temperature,
-                data.cutoff_frequency,
-                false,
-            );
-        }
-        Ok(())
-    };
-    gammas
-        .par_chunks_mut(stride)
-        .enumerate()
-        .try_for_each(compute)?;
-    Ok(gammas)
 }
 
 /// gamma of each triplet, `[triplet][temperature][band]`.
@@ -616,6 +532,7 @@ mod tests {
     use super::*;
     use crate::fc3_fourier::tests::{Crystal, Lcg, D_DIAG, Q_MAT};
     use crate::grgrid::{all_grid_addresses, grid_index_from_address};
+    use crate::interaction::{get_interaction_at_triplet, InteractionScratch};
     use crate::tetrahedron_method::all_relative_grid_address;
     use crate::triplet::{integration_weight, integration_weight_with_sigma};
 
@@ -649,7 +566,7 @@ mod tests {
                 data.atom_triplets,
                 data.masses,
                 data.band_indices,
-                data.symmetrize_fc3_q,
+                false,
                 data.cutoff_frequency,
                 false,
                 &mut InteractionScratch::new(),
@@ -726,7 +643,7 @@ mod tests {
 
     /// Compare the results for random fc3, frequencies and eigenvectors with the
     /// reference, and the results of one thread with those of all the threads.
-    fn compare(method: &WeightMethod, bz_grid_addresses: &[Vec3I], symmetrize_fc3_q: bool) {
+    fn compare(method: &WeightMethod, bz_grid_addresses: &[Vec3I]) {
         let num_band = 6;
         let num_grid = bz_grid_addresses.len();
         let crystal = Crystal::new(2, false, true, true);
@@ -750,7 +667,6 @@ mod tests {
             band_indices: &[5, 0, 2],
             temperatures_thz: &[0.0, 6.0],
             is_n_u: true,
-            symmetrize_fc3_q,
             cutoff_frequency: 1.0,
         };
         // q0 is the last grid point or its image in the grid, which have
@@ -839,8 +755,7 @@ mod tests {
                 cutoff: 0.75,
             },
         ] {
-            compare(&method, &addresses, false);
-            compare(&method, &addresses, true);
+            compare(&method, &addresses);
         }
     }
 }

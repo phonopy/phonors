@@ -30,9 +30,7 @@ pub struct InteractionScratch {
     pub sym_q_tmp: Vec<f64>,
     /// Non-zero `g_zero` positions for the current triplet.  Capacity
     /// up to `num_band0 * num_band^2` (~ 150 MiB at num_patom = 56).
-    /// Populated by `set_g_pos` at the start of each per-triplet kernel
-    /// and reused for the downstream `imag_self_energy_at_triplet` call
-    /// in `pp_collision::get_gammas_from_interaction`.
+    /// Populated by `set_g_pos` at the start of each per-triplet kernel.
     pub g_pos: Vec<[i64; 4]>,
     /// Sub-scratch for `reciprocal_to_normal_squared`.
     pub r2n: R2NScratch,

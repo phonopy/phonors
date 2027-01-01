@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Breaking.** `pp_collision`, `pp_collision_with_sigma` and
+  `collision_at_grid_point` no longer take `symmetrize_fc3_q`.
+  `interaction` still takes it.
+
+### Removed
+- **Breaking.** `collision_at_grid_points_batched`.  Call
+  `collision_at_grid_point` for each grid point instead.
+
 ## [0.10.0] - 2026-12-25
 
 ### Changed
