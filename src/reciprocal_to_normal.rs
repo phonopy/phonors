@@ -100,16 +100,22 @@ fn contract(
         .enumerate()
         .for_each(|(chunk, out_rows)| {
             let num_rows_chunk = out_rows.len() / num_s;
-            matmul(
-                MatMut::from_row_major_slice_mut(cmplx_as_c64_mut(out_rows), num_rows_chunk, num_s),
-                Accum::Replace,
-                array.subcols(chunk * max_rows, num_rows_chunk).transpose(),
-                eigvecs,
-                c64::new(1.0, 0.0),
-                Par::Seq,
-            );
-            clear_upper_registers();
+            let rows = array.subcols(chunk * max_rows, num_rows_chunk).transpose();
+            multiply(out_rows, rows, eigvecs);
         });
+}
+
+/// `out = a * b`, where `out` is row-major.
+pub(crate) fn multiply(out: &mut [Cmplx], a: MatRef<'_, c64>, b: MatRef<'_, c64>) {
+    matmul(
+        MatMut::from_row_major_slice_mut(cmplx_as_c64_mut(out), a.nrows(), b.ncols()),
+        Accum::Replace,
+        a,
+        b,
+        c64::new(1.0, 0.0),
+        Par::Seq,
+    );
+    clear_upper_registers();
 }
 
 /// Clear the upper halves of the vector registers of x86.

@@ -942,8 +942,7 @@ fn py_triplets_integration_weights<'py>(
     let fp_slice = c_slice(&frequency_points, "frequency_points must be C-contiguous")?;
     let f1_slice = c_slice(&frequencies1, "frequencies1 must be C-contiguous")?;
     let f2_slice = c_slice(&frequencies2, "frequencies2 must be C-contiguous")?;
-    let num_band1 = frequencies1.shape()[1] as i64;
-    let num_band2 = frequencies2.shape()[1] as i64;
+    let num_bands = [frequencies1.shape()[1], frequencies2.shape()[1]];
 
     let iw_slice = c_slice_mut(&mut iw, "iw must be C-contiguous")?;
     let iwz_slice = c_slice_mut(&mut iw_zero, "iw_zero must be C-contiguous")?;
@@ -955,10 +954,16 @@ fn py_triplets_integration_weights<'py>(
             gp_map: bzmap_slice,
             bz_grid_type,
         };
-        let inner_par = trip.len() < rayon::current_num_threads();
         triplet::integration_weight(
-            iw_slice, iwz_slice, fp_slice, &rga, &trip, &bzgrid, f1_slice, num_band1, f2_slice,
-            num_band2, tp, inner_par,
+            iw_slice,
+            iwz_slice,
+            fp_slice,
+            &rga,
+            &trip,
+            &bzgrid,
+            [f1_slice, f2_slice],
+            num_bands,
+            tp,
         )
     })
     .map_err(|e| match e {
@@ -3463,38 +3468,13 @@ fn py_detailed_imag_self_energy_with_g<'py>(
     Ok(())
 }
 
-/// Low-memory driver: tetrahedron-method gamma accumulation at a grid
-/// point.  Mirrors ``phono3py._phono3py.pp_collision``.
+/// Free the work arrays that the threads keep for ``pp_collision``,
+/// ``collision_at_grid_point`` and the functions related to them.
 ///
-/// Shapes:
-/// - ``collisions`` (out): ``(num_temps, num_band0)`` ``float64`` when
-///   ``is_n_u = False``, or ``(2, num_temps, num_band0)`` when ``True``
-///   (layer 0 = Normal, layer 1 = Umklapp).
-/// - ``relative_grid_address``: ``(24, 4, 3)`` ``int64``.
-/// - ``frequencies``: ``(num_grid, num_band)`` ``float64``.
-/// - ``eigenvectors``: ``(num_grid, num_band, num_band)`` ``complex128``.
-/// - ``triplets``: ``(num_triplets, 3)`` ``int64``.
-/// - ``triplet_weights``: ``(num_triplets,)`` ``int64``.
-/// - ``bz_grid_addresses``: ``(num_grid, 3)`` ``int64``.
-/// - ``bz_map``: flat BZ map (``int64``); layout is selected by
-///   ``bz_grid_type`` (1 = sparse, 2 = dense).
-/// - ``d_diag``: ``(3,)`` ``int64``.
-/// - ``q_mat``: ``(3, 3)`` ``int64``.
-/// - ``fc3`` / ``fc3_nonzero_indices`` / ``svecs`` / ``multiplicity``
-///   / ``masses`` / ``p2s_map`` / ``s2p_map`` / ``band_indices``
-///   / ``all_shortest``: same layouts as in ``interaction``.
-/// - ``temperatures_thz``: ``(num_temps,)`` ``float64``.
-/// Release the per-rayon-worker collision scratch back to the
-/// allocator.  Each rayon worker thread holds a ~250 MiB scratch (at
-/// num_patom = 56) for the lifetime of the process; this function
-/// drops them all.  The next ``pp_collision`` / ``collision_at_grid_point``
-/// call will lazily re-allocate.
-///
-/// Intended for memory-heavy follow-up steps (e.g. the LBTE kappa-solve
-/// diagonalization) that need every byte after the collision kernel
-/// has finished.  Must only be called when no Rust collision kernel
-/// is in flight; calling it from inside a rayon parallel context
-/// would deadlock.
+/// Each thread keeps arrays of the square of the number of bands until
+/// the end of the process.  They are allocated again at the next call.
+/// Must only be called when no Rust collision kernel is in flight;
+/// calling it from inside a rayon parallel context would deadlock.
 #[pyfunction]
 #[pyo3(name = "release_collision_scratch")]
 fn py_release_collision_scratch(py: Python<'_>) {
@@ -3517,6 +3497,27 @@ fn py_rayon_max_threads() -> usize {
     rayon::current_num_threads()
 }
 
+/// Low-memory driver: tetrahedron-method gamma accumulation at a grid
+/// point.  Mirrors ``phono3py._phono3py.pp_collision``.
+///
+/// Shapes:
+/// - ``collisions`` (out): ``(num_temps, num_band0)`` ``float64`` when
+///   ``is_n_u = False``, or ``(2, num_temps, num_band0)`` when ``True``
+///   (layer 0 = Normal, layer 1 = Umklapp).
+/// - ``relative_grid_address``: ``(24, 4, 3)`` ``int64``.
+/// - ``frequencies``: ``(num_grid, num_band)`` ``float64``.
+/// - ``eigenvectors``: ``(num_grid, num_band, num_band)`` ``complex128``.
+/// - ``triplets``: ``(num_triplets, 3)`` ``int64``.
+/// - ``triplet_weights``: ``(num_triplets,)`` ``int64``.
+/// - ``bz_grid_addresses``: ``(num_grid, 3)`` ``int64``.
+/// - ``bz_map``: flat BZ map (``int64``); layout is selected by
+///   ``bz_grid_type`` (1 = sparse, 2 = dense).
+/// - ``d_diag``: ``(3,)`` ``int64``.
+/// - ``q_mat``: ``(3, 3)`` ``int64``.
+/// - ``fc3`` / ``fc3_nonzero_indices`` / ``svecs`` / ``multiplicity``
+///   / ``masses`` / ``p2s_map`` / ``s2p_map`` / ``band_indices``
+///   / ``all_shortest``: same layouts as in ``interaction``.
+/// - ``temperatures_thz``: ``(num_temps,)`` ``float64``.
 #[pyfunction]
 #[pyo3(name = "pp_collision")]
 #[pyo3(signature = (
@@ -3561,7 +3562,6 @@ fn py_pp_collision<'py>(
     let num_patom = p2s_map.shape()[0];
     let num_satom = s2p_map.shape()[0];
     let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-    let num_band = num_patom * 3;
     let num_band0 = band_indices.shape()[0];
     let num_temps = temperatures_thz.shape()[0];
     let expected_shape: &[usize] = if is_n_u {
@@ -3656,29 +3656,24 @@ fn py_pp_collision<'py>(
             gp_map: bzmap_slice,
             bz_grid_type,
         };
-        pp_collision::get_pp_collision(
-            out_slice,
-            &rga,
-            freqs_slice,
-            eig_cmplx,
-            triplets_slice,
-            weights_slice,
-            &bzgrid,
-            d3,
-            q3,
-            fc3_slice,
+        let data = pp_collision::CollisionData {
+            frequencies: freqs_slice,
+            eigenvectors: eig_cmplx,
+            bz_grid_addresses: addr_slice,
+            d_diag: d3,
+            q_mat: q3,
+            fc3: fc3_slice,
             is_compact_fc3,
-            &atom_triplets,
-            masses_slice,
-            band_slice,
-            temps_slice,
+            atom_triplets: &atom_triplets,
+            masses: masses_slice,
+            band_indices: band_slice,
+            temperatures_thz: temps_slice,
             is_n_u,
             symmetrize_fc3_q,
             cutoff_frequency,
-            num_band0,
-            num_band,
-            deg_ids,
-        )
+        };
+        let method = pp_collision::WeightMethod::tetrahedron(&rga, &bzgrid, deg_ids);
+        pp_collision::get_pp_collision(out_slice, &data, &method, triplets_slice, weights_slice)
     })
     .map_err(|e| match e {
         BzGridError::BadGridType => PyValueError::new_err("bz_grid_type must be 1 or 2"),
@@ -3726,7 +3721,6 @@ fn py_pp_collision_with_sigma<'py>(
     let num_patom = p2s_map.shape()[0];
     let num_satom = s2p_map.shape()[0];
     let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-    let num_band = num_patom * 3;
     let num_band0 = band_indices.shape()[0];
     let num_temps = temperatures_thz.shape()[0];
     let expected_shape: &[usize] = if is_n_u {
@@ -3813,30 +3807,32 @@ fn py_pp_collision_with_sigma<'py>(
             all_shortest: all_short_slice,
             nonzero_indices: nonzero_slice,
         };
-        pp_collision::get_pp_collision_with_sigma(
-            out_slice,
-            sigma,
-            sigma_cutoff,
-            freqs_slice,
-            eig_cmplx,
-            triplets_slice,
-            weights_slice,
-            addr_slice,
-            d3,
-            q3,
-            fc3_slice,
+        let data = pp_collision::CollisionData {
+            frequencies: freqs_slice,
+            eigenvectors: eig_cmplx,
+            bz_grid_addresses: addr_slice,
+            d_diag: d3,
+            q_mat: q3,
+            fc3: fc3_slice,
             is_compact_fc3,
-            &atom_triplets,
-            masses_slice,
-            band_slice,
-            temps_slice,
+            atom_triplets: &atom_triplets,
+            masses: masses_slice,
+            band_indices: band_slice,
+            temperatures_thz: temps_slice,
             is_n_u,
             symmetrize_fc3_q,
             cutoff_frequency,
-            num_band0,
-            num_band,
-        );
-    });
+        };
+        let method = pp_collision::WeightMethod::Gaussian {
+            sigma,
+            cutoff: sigma * sigma_cutoff,
+        };
+        pp_collision::get_pp_collision(out_slice, &data, &method, triplets_slice, weights_slice)
+    })
+    .map_err(|e| match e {
+        BzGridError::BadGridType => PyValueError::new_err("bz_grid_type must be 1 or 2"),
+        BzGridError::BadTpType => PyValueError::new_err("tp_type must be 2, 3, or 4"),
+    })?;
     Ok(())
 }
 
@@ -3924,7 +3920,6 @@ fn py_collision_at_grid_point<'py>(
     let num_patom = p2s_map.shape()[0];
     let num_satom = s2p_map.shape()[0];
     let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-    let num_band = num_patom * 3;
     let num_band0 = band_indices.shape()[0];
     let num_temps = temperatures_thz.shape()[0];
     let num_sigma = sigmas.shape()[0];
@@ -4109,57 +4104,33 @@ fn py_collision_at_grid_point<'py>(
             gp_map: bzmap_slice,
             bz_grid_type,
         };
+        let data = pp_collision::CollisionData {
+            frequencies: freqs_slice,
+            eigenvectors: eig_cmplx,
+            bz_grid_addresses: addr_slice,
+            d_diag: d3,
+            q_mat: q3,
+            fc3: fc3_slice,
+            is_compact_fc3,
+            atom_triplets: &atom_triplets,
+            masses: masses_slice,
+            band_indices: band_slice,
+            temperatures_thz: temps_slice,
+            is_n_u,
+            symmetrize_fc3_q,
+            cutoff_frequency,
+        };
         for (i_sigma, chunk) in out_slice.chunks_mut(per_sigma_len).enumerate() {
             let sigma = sigmas_slice[i_sigma];
-            if sigma.is_nan() {
-                pp_collision::get_pp_collision(
-                    chunk,
-                    &rga,
-                    freqs_slice,
-                    eig_cmplx,
-                    triplets_slice,
-                    weights_slice,
-                    &bzgrid,
-                    d3,
-                    q3,
-                    fc3_slice,
-                    is_compact_fc3,
-                    &atom_triplets,
-                    masses_slice,
-                    band_slice,
-                    temps_slice,
-                    is_n_u,
-                    symmetrize_fc3_q,
-                    cutoff_frequency,
-                    num_band0,
-                    num_band,
-                    deg_ids,
-                )?;
+            let method = if sigma.is_nan() {
+                pp_collision::WeightMethod::tetrahedron(&rga, &bzgrid, deg_ids)
             } else {
-                pp_collision::get_pp_collision_with_sigma(
-                    chunk,
+                pp_collision::WeightMethod::Gaussian {
                     sigma,
-                    sigma_cutoffs_slice[i_sigma],
-                    freqs_slice,
-                    eig_cmplx,
-                    triplets_slice,
-                    weights_slice,
-                    addr_slice,
-                    d3,
-                    q3,
-                    fc3_slice,
-                    is_compact_fc3,
-                    &atom_triplets,
-                    masses_slice,
-                    band_slice,
-                    temps_slice,
-                    is_n_u,
-                    symmetrize_fc3_q,
-                    cutoff_frequency,
-                    num_band0,
-                    num_band,
-                );
-            }
+                    cutoff: sigma * sigma_cutoffs_slice[i_sigma],
+                }
+            };
+            pp_collision::get_pp_collision(chunk, &data, &method, triplets_slice, weights_slice)?;
         }
         Ok(())
     })
@@ -4241,7 +4212,6 @@ fn py_collision_at_grid_points_batched<'py>(
     let num_patom = p2s_map.shape()[0];
     let num_satom = s2p_map.shape()[0];
     let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-    let num_band = num_patom * 3;
     let num_band0 = band_indices.shape()[0];
     let num_temps = temperatures_thz.shape()[0];
     let num_sigma = sigmas.shape()[0];
@@ -4400,9 +4370,6 @@ fn py_collision_at_grid_points_batched<'py>(
         weights_owned.push(ir_weights);
     }
 
-    let triplets_per_gp: Vec<&[[i64; 3]]> = triplets_owned.iter().map(|v| v.as_slice()).collect();
-    let weights_per_gp: Vec<&[i64]> = weights_owned.iter().map(|v| v.as_slice()).collect();
-
     let out_slice = c_slice_mut(&mut collisions, "collisions must be C-contiguous")?;
     let per_sigma_len = if is_n_u {
         2 * num_temps * num_band0
@@ -4434,65 +4401,43 @@ fn py_collision_at_grid_points_batched<'py>(
             gp_map: bzmap_slice,
             bz_grid_type,
         };
-        // For each sigma, build per-gp mutable slots by slicing each
-        // gp's per_gp_len chunk at the i_sigma offset.  The sigma_slots
-        // Vec drops at end of iteration, so out_slice is available for
-        // the next sigma pass.
+        let data = pp_collision::CollisionData {
+            frequencies: freqs_slice,
+            eigenvectors: eig_cmplx,
+            bz_grid_addresses: addr_slice,
+            d_diag: d3,
+            q_mat: q3,
+            fc3: fc3_slice,
+            is_compact_fc3,
+            atom_triplets: &atom_triplets,
+            masses: masses_slice,
+            band_indices: band_slice,
+            temperatures_thz: temps_slice,
+            is_n_u,
+            symmetrize_fc3_q,
+            cutoff_frequency,
+        };
         for i_sigma in 0..num_sigma {
             let sigma = sigmas_slice[i_sigma];
-            let sigma_off = i_sigma * per_sigma_len;
-            let mut sigma_slots: Vec<&mut [f64]> = out_slice
-                .chunks_mut(per_gp_len)
-                .map(|chunk| &mut chunk[sigma_off..sigma_off + per_sigma_len])
-                .collect();
-            if sigma.is_nan() {
-                pp_collision::get_pp_collision_multi_gp(
-                    sigma_slots.as_mut_slice(),
-                    &triplets_per_gp,
-                    &weights_per_gp,
-                    &rga,
-                    freqs_slice,
-                    eig_cmplx,
-                    &bzgrid,
-                    d3,
-                    q3,
-                    fc3_slice,
-                    is_compact_fc3,
-                    &atom_triplets,
-                    masses_slice,
-                    band_slice,
-                    temps_slice,
-                    is_n_u,
-                    symmetrize_fc3_q,
-                    cutoff_frequency,
-                    num_band0,
-                    num_band,
-                    deg_ids,
-                )?;
+            let method = if sigma.is_nan() {
+                pp_collision::WeightMethod::tetrahedron(&rga, &bzgrid, deg_ids)
             } else {
-                pp_collision::get_pp_collision_with_sigma_multi_gp(
-                    sigma_slots.as_mut_slice(),
+                pp_collision::WeightMethod::Gaussian {
                     sigma,
-                    sigma_cutoffs_slice[i_sigma],
-                    &triplets_per_gp,
-                    &weights_per_gp,
-                    freqs_slice,
-                    eig_cmplx,
-                    addr_slice,
-                    d3,
-                    q3,
-                    fc3_slice,
-                    is_compact_fc3,
-                    &atom_triplets,
-                    masses_slice,
-                    band_slice,
-                    temps_slice,
-                    is_n_u,
-                    symmetrize_fc3_q,
-                    cutoff_frequency,
-                    num_band0,
-                    num_band,
-                );
+                    cutoff: sigma * sigma_cutoffs_slice[i_sigma],
+                }
+            };
+            let triplets_per_gp = triplets_owned.iter().zip(&weights_owned);
+            for (chunk, (triplets, weights)) in
+                out_slice.chunks_mut(per_gp_len).zip(triplets_per_gp)
+            {
+                pp_collision::get_pp_collision(
+                    &mut chunk[i_sigma * per_sigma_len..][..per_sigma_len],
+                    &data,
+                    &method,
+                    triplets,
+                    weights,
+                )?;
             }
         }
         Ok(())
