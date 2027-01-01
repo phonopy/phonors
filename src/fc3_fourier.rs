@@ -21,52 +21,54 @@
 //! the code).  Lattice vectors with the same lbar have the same phase at
 //! every q1, so that fc3 can be summed over them before q1 is given.
 //!
-//! Below, ijk = (i * num_patom + j) * num_patom + k is the index of the
-//! three atoms (`ijk_atoms` in the code).
+//! The eigenvectors at q0 are also common to the triplets, so that the sum
+//! over the atom i and its Cartesian component a is done before q1 is given,
+//! too.  Below, a, b, c are the Cartesian components of the atoms i, j, k, and
+//! e0 is the eigenvector of the band s0 times exp(i q0.tau_i) / sqrt(mass_i).
 //!
-//! 1. A(ijk, lbar) = sum of fc3 * exp(i q0.(R0 - R2)) over the pairs of
-//!    supercell atoms that have the same lbar.
-//! 2. B(m'_3, ijk, lbar_1, lbar_2) = sum of
-//!    A(ijk, lbar) * exp(2 pi i m'_3 lbar_3 / n_3) over lbar_3, for
-//!    m'_3 = 0, ..., n_3 - 1.
-//! 3. At each triplet, sum of B(m'_3, ijk, lbar_1, lbar_2) *
-//!    exp(2 pi i (m'_1 lbar_1 / n_1 + m'_2 lbar_2 / n_2)) over
-//!    (lbar_1, lbar_2), times the phases of the atomic positions.
+//! 1. A(ijk, lbar)[a, b, c] = sum of fc3 * exp(i q0.(R0 - R2)) over the pairs
+//!    of supercell atoms that have the same lbar.
+//! 2. C(s0, jk, lbar)[b, c] = sum of e0[i, a] * A(ijk, lbar)[a, b, c] over i
+//!    and a.
+//! 3. M(s0, jk)[b, c] = sum of C(s0, jk, lbar)[b, c] *
+//!    exp(2 pi i sum_x m'_x lbar_x / n_x) over lbar.  The sums over lbar_3,
+//!    lbar_2 and lbar_1 are done one after another.  The result of the first
+//!    sum depends only on m'_3, and that of the second sum on m'_3 and m'_2, so
+//!    that they are used for all the triplets that have these in common.
 //!
-//! `Fc3AtQ0::new` does 1 and 2, and `Fc3AtQ0::evaluate` does 3.  The
-//! symbols follow J. Phys.: Condens. Matter 35, 353001 (2023), where q0,
-//! q1, q2 are written as q, q', q''.
+//! `Fc3AtQ0::new` does 1 and 2, and `Fc3AtQ0::sum_over_lbar` does 3 for one
+//! band.  The symbols follow J. Phys.: Condens. Matter 35, 353001 (2023),
+//! where q0, q1, q2 are written as q, q', q''.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
+use faer::mat::MatRef;
 use rayon::prelude::*;
 
 use crate::common::{cmplx_conj, cmplx_mul, Cmplx, Vec3D};
+use crate::diagonalize::cmplx_as_c64;
 use crate::real_to_reciprocal::AtomTriplets;
+use crate::reciprocal_to_normal::multiply;
 
-/// Smallest number of primitive cells in the supercell to use `Fc3AtQ0`.
-/// For fewer cells the pairs of supercell atoms are few, and the sums over
-/// them once for q0 do not pay off.
-const MIN_NUM_CELLS: usize = 8;
+/// A at one atom triplet ijk and lbar, `[a][bc]`.
+type XyzBlock = [[Cmplx; 9]; 3];
 
-/// The 27 Cartesian components of A or B at one atom triplet ijk.
+/// The 9 Cartesian components bc of C or M at one pair of atoms jk, the real
+/// parts and then the imaginary parts.
 ///
-/// The real and imaginary parts are in separate arrays, because the sums
-/// are faster than with `[Cmplx; 27]`.
-#[derive(Default)]
-struct XyzBlock {
-    re: [f64; 27],
-    im: [f64; 27],
-}
+/// They are in separate arrays, because the sums are faster than with
+/// `[Cmplx; 9]`.  This is an array and not a struct, because `vec!` then asks
+/// the allocator for zeroed memory instead of writing the zeros.  This saves
+/// time only when C is large.
+pub type YzBlock = [[f64; 9]; 2];
 
-impl XyzBlock {
-    /// `self += phase * tensor`.
-    fn add_with_phase(&mut self, tensor: &XyzBlock, phase: Cmplx) {
-        for c in 0..27 {
-            self.re[c] += phase[0] * tensor.re[c] - phase[1] * tensor.im[c];
-            self.im[c] += phase[0] * tensor.im[c] + phase[1] * tensor.re[c];
-        }
+/// `sum += phase * tensor`.
+fn add_with_phase(sum: &mut YzBlock, tensor: &YzBlock, phase: Cmplx) {
+    let ([sum_re, sum_im], [re, im]) = (sum, tensor);
+    for c in 0..9 {
+        sum_re[c] += phase[0] * re[c] - phase[1] * im[c];
+        sum_im[c] += phase[0] * im[c] + phase[1] * re[c];
     }
 }
 
@@ -85,20 +87,25 @@ struct LatticeVector {
     phase: Cmplx,
 }
 
+/// The sum over one component of lbar.
+struct LbarSum {
+    /// The value of the component and the index of the result, for each term.
+    terms: Vec<(usize, usize)>,
+    num_results: usize,
+}
+
 /// fc3 with the sums that are common to the triplets of q0 done.
 pub struct Fc3AtQ0 {
     d_diag: [i64; 3],
-    /// Positions of the atoms in the primitive cell.
-    tau: Vec<Vec3D>,
-    /// `[ijk, lbar_1, lbar_2]` at which A is not empty, in ascending order.
-    columns: Vec<[usize; 3]>,
-    /// B(m'_3, ijk, lbar_1, lbar_2) at `[m'_3][column]`, where `column` is
-    /// the index in `columns`.  For each m'_3 and ijk, it is a plane of
-    /// lbar_1 and lbar_2.
-    planes_l1l2: Vec<Vec<XyzBlock>>,
+    /// C, `[band][(jk, lbar)]`.
+    fc3_at_bands: Vec<YzBlock>,
+    /// The sums over lbar_3, lbar_2 and lbar_1.
+    lbar_sums: [LbarSum; 3],
+    /// `exp(2 pi i m l / n)` along each axis, `[m][l]`.
+    phases: [Vec<Vec<Cmplx>>; 3],
 }
 
-fn expi(q: Vec3D, r: Vec3D) -> Cmplx {
+pub fn expi(q: Vec3D, r: Vec3D) -> Cmplx {
     let (sin_p, cos_p) = (2.0 * PI * (q[0] * r[0] + q[1] * r[1] + q[2] * r[2])).sin_cos();
     [cos_p, sin_p]
 }
@@ -118,11 +125,19 @@ fn split_ijk(ijk: usize, n: usize) -> [usize; 3] {
     [ijk / (n * n), ijk / n % n, ijk % n]
 }
 
+/// Positions of the atoms in the primitive cell.
+pub fn get_positions(atom_triplets: &AtomTriplets) -> Vec<Vec3D> {
+    let position = |&satom: &i64| {
+        let [_, start] = atom_triplets.multiplicity[satom as usize * atom_triplets.num_patom];
+        atom_triplets.svecs[start as usize]
+    };
+    atom_triplets.p2s_map.iter().map(position).collect()
+}
+
 impl Fc3AtQ0 {
     /// Do the sums that are common to the triplets of q0.
     ///
-    /// Returns `None` if the supercell has too few primitive cells for this
-    /// to be faster than `real_to_reciprocal`.
+    /// `eigvecs0` is e0 of the bands to compute, `[band][component]`.
     pub fn new(
         q0: Vec3D,
         d_diag: [i64; 3],
@@ -130,22 +145,12 @@ impl Fc3AtQ0 {
         fc3: &[f64],
         is_compact_fc3: bool,
         atom_triplets: &AtomTriplets,
-    ) -> Option<Self> {
+        eigvecs0: &[Cmplx],
+    ) -> Self {
         let num_patom = atom_triplets.num_patom;
-        if atom_triplets.num_satom < MIN_NUM_CELLS * num_patom {
-            return None;
-        }
-
-        let tau: Vec<Vec3D> = atom_triplets
-            .p2s_map
-            .iter()
-            .map(|&s| {
-                let [_, start] = atom_triplets.multiplicity[s as usize * num_patom];
-                atom_triplets.svecs[start as usize]
-            })
-            .collect();
-        let vectors = get_lattice_vectors(q0, &tau, q_mat, atom_triplets);
-        let sums: Vec<Vec<LbarTensor>> = (0..num_patom.pow(3))
+        let num_pairs = num_patom * num_patom;
+        let vectors = get_lattice_vectors(q0, &get_positions(atom_triplets), q_mat, atom_triplets);
+        let tensors: Vec<Vec<LbarTensor>> = (0..num_patom.pow(3))
             .into_par_iter()
             .map(|ijk_atoms| {
                 sum_atom_pairs(
@@ -158,73 +163,139 @@ impl Fc3AtQ0 {
                 )
             })
             .collect();
-        let mut columns = Vec::new();
-        let mut column_terms = Vec::new();
-        for (ijk_atoms, tensors_l1l2l3) in sums.iter().enumerate() {
-            for terms in tensors_l1l2l3.chunk_by(|(l1l2l3, _), (next, _)| l1l2l3[..2] == next[..2])
-            {
-                let [l1, l2, _] = terms[0].0;
-                columns.push([ijk_atoms, l1, l2]);
-                column_terms.push(terms);
-            }
-        }
-        // Allocate planes_l1l2 in this thread.  Memory that is allocated by
-        // many threads can stay in the process after it is freed.
-        let mut planes_l1l2: Vec<Vec<XyzBlock>> = (0..d_diag[2])
-            .map(|_| Vec::with_capacity(column_terms.len()))
+        // A of each atom i at jk.
+        let tensors_at = |jk: usize| tensors.iter().skip(jk).step_by(num_pairs);
+        let lbars: Vec<Vec<[usize; 3]>> = (0..num_pairs)
+            .into_par_iter()
+            .map(|jk| {
+                let lbars = tensors_at(jk).flatten().map(|(lbar, _)| *lbar);
+                // At least one lbar, so that M has all jk.
+                let lbars: BTreeSet<_> = lbars.chain([[0; 3]]).collect();
+                lbars.into_iter().collect()
+            })
             .collect();
-        planes_l1l2
-            .par_iter_mut()
+
+        // Divide C into the parts of each jk, `[jk][band][lbar]`.
+        let num_lbars = lbars.iter().map(Vec::len).sum();
+        let num_band0 = eigvecs0.len() / (num_patom * 3);
+        let mut fc3_at_bands = vec![[[0.0; 9]; 2]; num_band0 * num_lbars];
+        let mut parts: Vec<Vec<&mut [YzBlock]>> = lbars.iter().map(|_| Vec::new()).collect();
+        for fc3_at_band in fc3_at_bands.chunks_mut(num_lbars) {
+            let mut rest = fc3_at_band;
+            for (part, lbars) in parts.iter_mut().zip(&lbars) {
+                let (fc3_at_jk, others) = rest.split_at_mut(lbars.len());
+                part.push(fc3_at_jk);
+                rest = others;
+            }
+        }
+        parts
+            .into_par_iter()
             .enumerate()
-            .for_each(|(m3, plane)| {
-                let phases = grid_phases(m3 as i64, d_diag[2]);
-                for terms in &column_terms {
-                    plane.push(sum_over_l3(terms, &phases));
-                }
-            });
-        Some(Self {
+            .for_each(|(jk, part)| sum_over_atoms0(part, tensors_at(jk), &lbars[jk], eigvecs0));
+        Self {
             d_diag,
-            tau,
-            columns,
-            planes_l1l2,
-        })
+            fc3_at_bands,
+            lbar_sums: make_lbar_sums(&lbars),
+            phases: d_diag.map(|n| (0..n).map(|m| grid_phases(m, n)).collect()),
+        }
     }
 
-    /// Write fc3 in reciprocal space at a triplet, in the layout of
-    /// `real_to_reciprocal`.  `address1` is m' of q1.
+    /// Write M, `[jk]`, in `sums[2]`, and the results of the first two sums over
+    /// lbar in `sums[0]` and `sums[1]`.
     ///
-    /// `q_vecs[0]` may be another BZ image of the q0 given to `new`, since
-    /// the images are chosen at each triplet to make q0 + q1 + q2 small.
-    /// This does not change B, which has only lattice vectors in its phases.
-    pub fn evaluate(&self, fc3_reciprocal: &mut [Cmplx], q_vecs: &[Vec3D; 3], address1: [i64; 3]) {
-        let num_patom = self.tau.len();
-        let address: [i64; 3] = std::array::from_fn(|x| address1[x].rem_euclid(self.d_diag[x]));
-        let phases_l1 = grid_phases(address[0], self.d_diag[0]);
-        let phases_l2 = grid_phases(address[1], self.d_diag[1]);
-        let phases_tau =
-            |q: Vec3D| -> Vec<Cmplx> { self.tau.iter().map(|&t| expi(q, t)).collect() };
-        let [phases_i, phases_j, phases_k] = q_vecs.map(phases_tau);
-
-        let plane = &self.planes_l1l2[address[2] as usize];
-        let mut start = 0;
-        fc3_reciprocal.fill([0.0, 0.0]);
-        for columns in self.columns.chunk_by(|a, b| a[0] == b[0]) {
-            let mut sum = XyzBlock::default();
-            for ([_, l1, l2], tensor) in columns.iter().zip(&plane[start..]) {
-                sum.add_with_phase(tensor, cmplx_mul(phases_l1[*l1], phases_l2[*l2]));
-            }
-            start += columns.len();
-            let ijk_atoms = columns[0][0];
-            let [i, j, k] = split_ijk(ijk_atoms, num_patom);
-            let phase = cmplx_mul(cmplx_mul(phases_i[i], phases_j[j]), phases_k[k]);
-            for (c, value) in fc3_reciprocal[ijk_atoms * 27..][..27]
-                .iter_mut()
-                .enumerate()
-            {
-                *value = cmplx_mul([sum.re[c], sum.im[c]], phase);
+    /// `s0` is the index of the band, and `address1` is m' of q1.  The first
+    /// `num_done` sums are not done.  Their results must be in `sums`.
+    pub fn sum_over_lbar(
+        &self,
+        sums: &mut [Vec<YzBlock>; 3],
+        s0: usize,
+        address1: [i64; 3],
+        num_done: usize,
+    ) {
+        let num_lbars = self.lbar_sums[0].terms.len();
+        for n in num_done..3 {
+            let axis = 2 - n;
+            let m = address1[axis].rem_euclid(self.d_diag[axis]);
+            let phases = &self.phases[axis][m as usize];
+            let LbarSum { terms, num_results } = &self.lbar_sums[n];
+            let (previous, results) = sums.split_at_mut(n);
+            let tensors = match previous.last() {
+                Some(tensors) => tensors,
+                None => &self.fc3_at_bands[s0 * num_lbars..][..num_lbars],
+            };
+            results[0].clear();
+            results[0].resize(*num_results, [[0.0; 9]; 2]);
+            for (&(l, index), tensor) in terms.iter().zip(tensors) {
+                add_with_phase(&mut results[0][index], tensor, phases[l]);
             }
         }
     }
+}
+
+/// Write C at one jk, `[band][lbar]`.
+///
+/// `tensors` is A of each atom i, and `lbars` is all lbar in them.
+fn sum_over_atoms0<'a>(
+    mut out: Vec<&mut [YzBlock]>,
+    tensors: impl Iterator<Item = &'a Vec<LbarTensor>>,
+    lbars: &[[usize; 3]],
+    eigvecs0: &[Cmplx],
+) {
+    let num_band0 = out.len();
+    let num_band = eigvecs0.len() / num_band0;
+    let row_size = lbars.len() * 9;
+    // A, `[component of i][lbar][bc]`.
+    let mut matrix = vec![[0.0, 0.0]; num_band * row_size];
+    for (i, tensors_lbar) in tensors.enumerate() {
+        for (lbar, tensor) in tensors_lbar {
+            let index = lbars.binary_search(lbar).unwrap();
+            for (a, values) in tensor.iter().enumerate() {
+                matrix[(i * 3 + a) * row_size + index * 9..][..9].copy_from_slice(values);
+            }
+        }
+    }
+    let mut product = vec![[0.0, 0.0]; num_band0 * row_size];
+    multiply(
+        &mut product,
+        MatRef::from_row_major_slice(cmplx_as_c64(eigvecs0), num_band0, num_band),
+        MatRef::from_row_major_slice(cmplx_as_c64(&matrix), num_band, row_size),
+    );
+    for (out, row) in out.iter_mut().zip(product.chunks(row_size)) {
+        for (block, values) in out.iter_mut().zip(row.chunks(9)) {
+            *block = std::array::from_fn(|x| std::array::from_fn(|n| values[n][x]));
+        }
+    }
+}
+
+/// The sums over lbar_3, lbar_2 and lbar_1.  `lbars` is lbar of each jk in
+/// ascending order.
+fn make_lbar_sums(lbars: &[Vec<[usize; 3]>]) -> [LbarSum; 3] {
+    // `[jk, lbar_1, lbar_2, lbar_3]`.  The last one is removed after each sum.
+    let mut keys: Vec<Vec<usize>> = lbars
+        .iter()
+        .enumerate()
+        .flat_map(|(jk, lbars)| {
+            lbars
+                .iter()
+                .map(move |[l1, l2, l3]| vec![jk, *l1, *l2, *l3])
+        })
+        .collect();
+    std::array::from_fn(|_| {
+        let mut results: Vec<Vec<usize>> = Vec::new();
+        let mut terms = Vec::new();
+        for mut key in keys.drain(..) {
+            let l = key.pop().unwrap();
+            if results.last() != Some(&key) {
+                results.push(key);
+            }
+            terms.push((l, results.len() - 1));
+        }
+        keys = results;
+        LbarSum {
+            terms,
+            num_results: keys.len(),
+        }
+    })
 }
 
 /// Lattice vector of each shortest vector in `atom_triplets.svecs`, in the
@@ -387,36 +458,24 @@ fn add_atom_pair(
             let l1l2l3: [usize; 3] =
                 std::array::from_fn(|n| (r1.qt_l[n] - r2.qt_l[n]).rem_euclid(d_diag[n]) as usize);
             let phase = cmplx_mul(phase0, r2.phase);
-            let tensor = tensors_l1l2l3.entry(l1l2l3).or_default();
-            for c in 0..27 {
-                tensor.re[c] += phase[0] * fc3_ijk[c];
-                tensor.im[c] += phase[1] * fc3_ijk[c];
+            let tensor: &mut XyzBlock = tensors_l1l2l3.entry(l1l2l3).or_default();
+            for (value, fc3) in tensor.as_flattened_mut().iter_mut().zip(fc3_ijk) {
+                value[0] += phase[0] * fc3;
+                value[1] += phase[1] * fc3;
             }
         }
     }
 }
 
-/// B(m'_3, ijk, lbar_1, lbar_2) at one m'_3 and (ijk, lbar_1, lbar_2).
-///
-/// `terms` is A(ijk, lbar) at this (ijk, lbar_1, lbar_2), and
-/// `phases[lbar_3]` is exp(2 pi i m'_3 lbar_3 / n_3).
-fn sum_over_l3(terms: &[LbarTensor], phases: &[Cmplx]) -> XyzBlock {
-    let mut sum = XyzBlock::default();
-    for ([_, _, l3], tensor) in terms {
-        sum.add_with_phase(tensor, phases[*l3]);
-    }
-    sum
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::real_to_reciprocal::real_to_reciprocal;
 
     /// Pseudo random numbers in [-1, 1).
-    struct Lcg(u64);
+    pub struct Lcg(pub u64);
     impl Lcg {
-        fn next(&mut self) -> f64 {
+        pub fn next(&mut self) -> f64 {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)
@@ -425,154 +484,207 @@ mod tests {
         }
     }
 
-    const D_DIAG: [i64; 3] = [4, 3, 5];
-    const Q_MAT: [[i64; 3]; 3] = [[1, 1, 0], [0, 1, -1], [1, 1, 1]];
+    pub const D_DIAG: [i64; 3] = [4, 3, 5];
+    pub const Q_MAT: [[i64; 3]; 3] = [[1, 1, 0], [0, 1, -1], [1, 1, 1]];
+    /// Supercell dimensions.
+    const DIMS: [i64; 3] = [2, 2, 3];
 
     fn q_of(address: [i64; 3]) -> Vec3D {
-        let mut q = [0.0; 3];
-        for (x, slot) in q.iter_mut().enumerate() {
-            *slot = (0..3)
+        std::array::from_fn(|x| {
+            (0..3)
                 .map(|y| Q_MAT[x][y] as f64 * address[y] as f64 / D_DIAG[y] as f64)
-                .sum();
-        }
-        q
+                .sum()
+        })
     }
 
-    /// One and two atoms in the primitive cell, and two atoms with fc3 that
-    /// is zero at some ijk.  Compare with `real_to_reciprocal` at all q1,
-    /// with other BZ images of q0 and q2 at some of them.
-    fn compare(make_r0_average: bool, is_compact_fc3: bool) {
-        for (num_patom, has_empty_ijk) in [(1, false), (2, false), (2, true)] {
-            assert_eq!(
-                count_matches(
-                    num_patom,
-                    has_empty_ijk,
-                    [2, 2, 3],
-                    make_r0_average,
-                    is_compact_fc3
-                ),
-                Some(60)
-            );
-        }
-    }
-
-    /// Number of q1 compared, or `None` if `Fc3AtQ0` is not used.
-    ///
-    /// With `has_empty_ijk`, fc3 is zero where two of i, j, k are the second
-    /// atom.
-    fn count_matches(
-        num_patom: usize,
-        has_empty_ijk: bool,
-        dims: [i64; 3],
-        make_r0_average: bool,
-        is_compact_fc3: bool,
-    ) -> Option<i32> {
-        let positions = &[[0.0, 0.0, 0.0], [0.5, 0.3, 0.25]][..num_patom];
-        let num_cells = dims.iter().product::<i64>();
-        let num_satom = num_patom * num_cells as usize;
-        let mut atoms = Vec::new();
-        for (p, _) in positions.iter().enumerate() {
-            for a in 0..dims[0] {
-                for b in 0..dims[1] {
-                    for c in 0..dims[2] {
-                        atoms.push((p, [a, b, c]));
-                    }
-                }
-            }
-        }
-        let p2s_map = &[0i64, num_cells][..num_patom];
-        let s2p_map: Vec<i64> = atoms.iter().map(|a| p2s_map[a.0]).collect();
-        let (mut svecs, mut multiplicity) = (Vec::new(), Vec::new());
-        for (p, cell) in &atoms {
-            for origin in positions {
-                let mut images: Vec<(f64, Vec3D)> = Vec::new();
-                for n in 0..27i64 {
-                    let shift = [n / 9 - 1, n / 3 % 3 - 1, n % 3 - 1];
-                    let mut v = [0.0; 3];
-                    for x in 0..3 {
-                        v[x] = (cell[x] + shift[x] * dims[x]) as f64 + positions[*p][x] - origin[x];
-                    }
-                    images.push((v[0] * v[0] + v[1] * v[1] + v[2] * v[2], v));
-                }
-                let shortest = images.iter().map(|i| i.0).fold(f64::MAX, f64::min);
-                let start = svecs.len() as i64;
-                svecs.extend(images.iter().filter(|i| i.0 < shortest + 1e-8).map(|i| i.1));
-                multiplicity.push([svecs.len() as i64 - start, start]);
-            }
-        }
-
-        let mut rng = Lcg(1);
-        let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-        let num_pairs = num_satom * num_satom;
-        let fc3: Vec<f64> = (0..num_rows * num_pairs * 27).map(|_| rng.next()).collect();
-        let nonzero_indices: Vec<i8> = (0..num_rows * num_pairs)
+    /// Grid addresses of 60 triplets that have all m' of q1.  m'_1 changes
+    /// fastest and m'_3 slowest.  Some of them have other BZ images of q0, q1
+    /// and q2.
+    pub fn make_addresses() -> Vec<[[i64; 3]; 3]> {
+        (0..60i64)
             .map(|n| {
-                let row = n / num_pairs * num_satom / num_rows;
-                let [i, j, k] = [row, n / num_satom % num_satom, n % num_satom].map(|s| atoms[s].0);
-                (rng.next() > -0.6 && !(has_empty_ijk && i + j + k == 2)) as i8
+                let axis = (n % 3) as usize;
+                let mut address0 = [1, 2, -1];
+                let mut address1 = [n % 4 - 1, n / 4 % 3 - 1, n / 12 - 2];
+                address0[axis] -= D_DIAG[axis] * (n / 3 % 2);
+                address1[axis] += D_DIAG[axis] * (n % 2);
+                let address2 = std::array::from_fn(|x| {
+                    -address0[x] - address1[x] + D_DIAG[x] * ((n + x as i64) % 3 - 1)
+                });
+                [address0, address1, address2]
             })
-            .collect();
-        let all_shortest: Vec<i8> = (0..num_patom * num_pairs)
-            .map(|_| (rng.next() > 0.0) as i8)
-            .collect();
-        let atom_triplets = AtomTriplets {
-            svecs: &svecs,
-            num_satom,
-            num_patom,
-            multiplicity: &multiplicity,
-            p2s_map,
-            s2p_map: &s2p_map,
-            make_r0_average,
-            all_shortest: &all_shortest,
-            nonzero_indices: &nonzero_indices,
-        };
+            .collect()
+    }
 
-        let address0 = [1i64, 2, -1];
-        let addresses1: Vec<[i64; 3]> = (0..60)
-            .map(|n| [n / 15 - 1, n / 5 % 3 - 1, n % 5 - 2])
-            .collect();
-        let fc3_at_q0 = Fc3AtQ0::new(
-            q_of(address0),
-            D_DIAG,
-            Q_MAT,
-            &fc3,
-            is_compact_fc3,
-            &atom_triplets,
-        )?;
+    /// Supercell with random fc3.
+    pub struct Crystal {
+        pub fc3: Vec<f64>,
+        pub is_compact_fc3: bool,
+        num_patom: usize,
+        make_r0_average: bool,
+        svecs: Vec<Vec3D>,
+        multiplicity: Vec<[i64; 2]>,
+        p2s_map: Vec<i64>,
+        s2p_map: Vec<i64>,
+        all_shortest: Vec<i8>,
+        nonzero_indices: Vec<i8>,
+    }
 
-        assert!(multiplicity.iter().any(|m| m[0] > 2));
-        let mut count = 0;
-        for (n, &address1) in addresses1.iter().enumerate() {
-            let n = n as i64;
-            let mut address1 = address1;
-            address1[(n % 3) as usize] += D_DIAG[(n % 3) as usize] * (n % 2);
-            let mut image0 = address0;
-            image0[(n % 3) as usize] -= D_DIAG[(n % 3) as usize] * (n / 3 % 2);
-            let mut address2 = [0; 3];
-            for x in 0..3 {
-                address2[x] = -image0[x] - address1[x] + D_DIAG[x] * ((n + x as i64) % 3 - 1);
+    impl Crystal {
+        /// With `has_empty_jk`, fc3 is zero where two or three of the atoms are
+        /// the second atom of the primitive cell.
+        pub fn new(
+            num_patom: usize,
+            has_empty_jk: bool,
+            make_r0_average: bool,
+            is_compact_fc3: bool,
+        ) -> Self {
+            let positions = &[[0.0, 0.0, 0.0], [0.5, 0.3, 0.25]][..num_patom];
+            let num_cells = DIMS.iter().product::<i64>();
+            let num_satom = num_patom * num_cells as usize;
+            let mut atoms = Vec::new();
+            for p in 0..num_patom {
+                for a in 0..DIMS[0] {
+                    for b in 0..DIMS[1] {
+                        for c in 0..DIMS[2] {
+                            atoms.push((p, [a, b, c]));
+                        }
+                    }
+                }
             }
-            let q_vecs = [q_of(image0), q_of(address1), q_of(address2)];
-            let mut expected = vec![[0.0; 2]; num_patom.pow(3) * 27];
-            let mut actual = vec![[9.0; 2]; num_patom.pow(3) * 27];
-            real_to_reciprocal(
-                &mut expected,
-                &q_vecs,
-                &fc3,
+            let p2s_map = [0, num_cells][..num_patom].to_vec();
+            let s2p_map = atoms.iter().map(|a| p2s_map[a.0]).collect();
+            let (mut svecs, mut multiplicity) = (Vec::new(), Vec::new());
+            for (p, cell) in &atoms {
+                for origin in positions {
+                    let mut images: Vec<(f64, Vec3D)> = Vec::new();
+                    for n in 0..27i64 {
+                        let shift = [n / 9 - 1, n / 3 % 3 - 1, n % 3 - 1];
+                        let v: Vec3D = std::array::from_fn(|x| {
+                            (cell[x] + shift[x] * DIMS[x]) as f64 + positions[*p][x] - origin[x]
+                        });
+                        images.push((v[0] * v[0] + v[1] * v[1] + v[2] * v[2], v));
+                    }
+                    let shortest = images.iter().map(|i| i.0).fold(f64::MAX, f64::min);
+                    let start = svecs.len() as i64;
+                    svecs.extend(images.iter().filter(|i| i.0 < shortest + 1e-8).map(|i| i.1));
+                    multiplicity.push([svecs.len() as i64 - start, start]);
+                }
+            }
+            assert!(multiplicity.iter().any(|m| m[0] > 2));
+
+            let mut rng = Lcg(1);
+            let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
+            let num_pairs = num_satom * num_satom;
+            let fc3 = (0..num_rows * num_pairs * 27).map(|_| rng.next()).collect();
+            let nonzero_indices = (0..num_rows * num_pairs)
+                .map(|n| {
+                    let row = n / num_pairs * num_satom / num_rows;
+                    let satoms = [row, n / num_satom % num_satom, n % num_satom];
+                    let num_second: usize = satoms.iter().map(|&s| atoms[s].0).sum();
+                    (rng.next() > -0.6 && !(has_empty_jk && num_second >= 2)) as i8
+                })
+                .collect();
+            let all_shortest = (0..num_patom * num_pairs)
+                .map(|_| (rng.next() > 0.0) as i8)
+                .collect();
+            Self {
+                fc3,
+                is_compact_fc3,
+                num_patom,
+                make_r0_average,
+                svecs,
+                multiplicity,
+                p2s_map,
+                s2p_map,
+                all_shortest,
+                nonzero_indices,
+            }
+        }
+
+        pub fn atom_triplets(&self) -> AtomTriplets<'_> {
+            AtomTriplets {
+                svecs: &self.svecs,
+                num_satom: self.s2p_map.len(),
+                num_patom: self.num_patom,
+                multiplicity: &self.multiplicity,
+                p2s_map: &self.p2s_map,
+                s2p_map: &self.s2p_map,
+                make_r0_average: self.make_r0_average,
+                all_shortest: &self.all_shortest,
+                nonzero_indices: &self.nonzero_indices,
+            }
+        }
+    }
+
+    /// Compare M with the sum over the components at q0 of the result of
+    /// `real_to_reciprocal`, at all q1.
+    fn compare(make_r0_average: bool, is_compact_fc3: bool) {
+        for (num_patom, has_empty_jk) in [(1, false), (2, false), (2, true)] {
+            let crystal = Crystal::new(num_patom, has_empty_jk, make_r0_average, is_compact_fc3);
+            let atom_triplets = crystal.atom_triplets();
+            let positions = get_positions(&atom_triplets);
+            let num_band = num_patom * 3;
+            let mut rng = Lcg(2);
+            // Two bands.
+            let eigvecs0: Vec<Cmplx> = (0..2 * num_band)
+                .map(|_| [rng.next(), rng.next()])
+                .collect();
+            let addresses = make_addresses();
+            let fc3_at_q0 = Fc3AtQ0::new(
+                q_of(addresses[0][0]),
+                D_DIAG,
+                Q_MAT,
+                &crystal.fc3,
                 is_compact_fc3,
                 &atom_triplets,
-                false,
+                &eigvecs0,
             );
-            fc3_at_q0.evaluate(&mut actual, &q_vecs, address1);
-            assert!(expected.iter().any(|c| c[0].abs() > 1.0));
-            let is_empty = |tensor: &[Cmplx]| tensor.iter().all(|c| *c == [0.0; 2]);
-            assert_eq!(expected.chunks(27).any(is_empty), has_empty_ijk);
-            for (e, a) in expected.iter().zip(&actual) {
-                assert!((e[0] - a[0]).abs() < 1e-10 && (e[1] - a[1]).abs() < 1e-10);
+            for s0 in 0..2 {
+                let mut sums = Default::default();
+                for (n, address) in addresses.iter().enumerate() {
+                    // m'_1 has 4 values and m'_2 has 3 values.
+                    let num_done = match n {
+                        n if n % 12 == 0 => 0,
+                        n if n % 4 == 0 => 1,
+                        _ => 2,
+                    };
+                    fc3_at_q0.sum_over_lbar(&mut sums, s0, address[1], num_done);
+                    assert_eq!(sums[2].len(), num_patom * num_patom);
+
+                    let q_vecs = address.map(q_of);
+                    let mut fc3_reciprocal = vec![[0.0; 2]; num_patom.pow(3) * 27];
+                    real_to_reciprocal(
+                        &mut fc3_reciprocal,
+                        &q_vecs,
+                        &crystal.fc3,
+                        is_compact_fc3,
+                        &atom_triplets,
+                        false,
+                    );
+                    let mut expected = vec![[[0.0; 2]; 9]; num_patom * num_patom];
+                    for (index, value) in fc3_reciprocal.iter().enumerate() {
+                        let [i, j, k] = split_ijk(index / 27, num_patom);
+                        let [a, b, c] = split_ijk(index % 27, 3);
+                        let mut term = cmplx_mul(eigvecs0[s0 * num_band + i * 3 + a], *value);
+                        for (q, atom) in q_vecs.iter().zip([i, j, k]) {
+                            term = cmplx_mul(term, cmplx_conj(expi(*q, positions[atom])));
+                        }
+                        let sum = &mut expected[j * num_patom + k][b * 3 + c];
+                        *sum = [sum[0] + term[0], sum[1] + term[1]];
+                    }
+                    let is_empty = |block: &[Cmplx; 9]| *block == [[0.0; 2]; 9];
+                    assert_eq!(expected.iter().any(is_empty), has_empty_jk);
+                    assert!(expected.as_flattened().iter().any(|v| v[0].abs() > 1.0));
+                    for (expected, actual) in expected.iter().zip(&sums[2]) {
+                        for (bc, value) in expected.iter().enumerate() {
+                            assert!((value[0] - actual[0][bc]).abs() < 1e-10);
+                            assert!((value[1] - actual[1][bc]).abs() < 1e-10);
+                        }
+                    }
+                }
             }
-            count += 1;
         }
-        Some(count)
     }
 
     #[test]
@@ -588,11 +700,5 @@ mod tests {
     #[test]
     fn matches_real_to_reciprocal_no_r0_average() {
         compare(false, true);
-    }
-
-    #[test]
-    fn not_used_for_few_primitive_cells() {
-        assert!(count_matches(2, false, [2, 2, 2], true, true).is_some());
-        assert!(count_matches(2, false, [2, 1, 3], true, true).is_none());
     }
 }

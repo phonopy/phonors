@@ -33,27 +33,6 @@ impl<T> SyncMutPtr<T> {
 
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 
-/// Per-channel relative grid addresses: 2 sign channels (q2, q3),
-/// 24 * n tetrahedra, 4 vertices, 3 spatial components.  Built by
-/// `triplet::set_relative_grid_address`.
-pub type TpRelativeGridAddress = [Vec<[Vec3I; 4]>; 2];
-
-/// BZ-grid indices of the tetrahedron vertices of a triplet, per
-/// channel: `[2][num_tetra][4]`.
-type TpVertices = [Vec<[i64; 4]>; 2];
-
-/// Frequencies at the tetrahedron vertices of one band pair, per
-/// channel: `[3][num_tetra][4]`.
-type FreqVertices = [Vec<[f64; 4]>; 3];
-
-fn new_freq_vertices(num_tetra: usize) -> FreqVertices {
-    [
-        vec![[0.0f64; 4]; num_tetra],
-        vec![[0.0f64; 4]; num_tetra],
-        vec![[0.0f64; 4]; num_tetra],
-    ]
-}
-
 /// Triplet integration-weight type.
 ///
 /// * `Type2`: q1+q2+q3=G, ph-ph lifetime — outputs `(g[2], g[0]-g[1])`.
@@ -89,133 +68,164 @@ impl TpType {
     }
 }
 
-/// Public: tetrahedron-method integration weights for a single triplet.
+/// The different vertices of the tetrahedra around q1 and q2 of a triplet.
 ///
-/// Mirrors `tpi_get_integration_weight`.  `iw_ch` is a slice of
-/// per-channel output blocks for this triplet; its length must equal
-/// `tp_type.num_channels()` and each inner slice covers
-/// `num_band0 * num_band1 * num_band2` elements.  `iw_zero` is the
-/// (single-channel) flag block of the same per-block size.  Disjoint
-/// slices across triplets make this safe to call from rayon.
-pub fn integration_weight_per_triplet(
+/// A vertex is shared by many tetrahedra.  The 24 tetrahedra have 96 vertices,
+/// of which 15 are different.
+pub struct DistinctVertices {
+    tp_type: TpType,
+    /// Grid addresses of the vertices relative to q1 and to q2.
+    relative_addresses: [Vec<Vec3I>; 2],
+    /// Indices of the vertices of each tetrahedron.
+    tetrahedra: Vec<[usize; 4]>,
+}
+
+/// Frequencies at the different vertices of a triplet, for q1 and q2.
+pub struct VertexFrequencies {
+    /// `[band][vertex]`.
+    frequencies: [Vec<f64>; 2],
+    /// Smallest and largest frequencies of each band.
+    ranges: [Vec<(f64, f64)>; 2],
+}
+
+impl DistinctVertices {
+    /// `relative_grid_address` holds 24 tetrahedra, or several sets of 24
+    /// concatenated.
+    ///
+    /// When q1 moves to a vertex, q2 moves in the opposite direction if
+    /// q0 + q1 + q2 = G (`Type2` and `Type3`), and in the same direction if
+    /// q + k_i - k_f = G (`Type4`).
+    pub fn new(relative_grid_address: &[[Vec3I; 4]], tp_type: TpType) -> Self {
+        let sign = if tp_type == TpType::Type4 { 1 } else { -1 };
+        let mut addresses = relative_grid_address.as_flattened().to_vec();
+        addresses.sort();
+        addresses.dedup();
+        let index_of = |address| addresses.binary_search(&address).unwrap();
+        Self {
+            tp_type,
+            tetrahedra: relative_grid_address
+                .iter()
+                .map(|tetrahedron| tetrahedron.map(index_of))
+                .collect(),
+            relative_addresses: [1, sign]
+                .map(|sign| addresses.iter().map(|a| a.map(|x| sign * x)).collect()),
+        }
+    }
+
+    /// Read the frequencies at the vertices of a triplet.
+    ///
+    /// `frequencies` and `num_bands` are those for q1 and q2.  Negative
+    /// frequencies are replaced by zero except for `Type4`.
+    pub fn read_frequencies(
+        &self,
+        triplet: [i64; 3],
+        bzgrid: &BzGridView,
+        frequencies: [&[f64]; 2],
+        num_bands: [usize; 2],
+    ) -> Result<VertexFrequencies, BzGridError> {
+        let num_vertices = self.relative_addresses[0].len();
+        let mut at_vertices = num_bands.map(|num_band| vec![0.0; num_band * num_vertices]);
+        let mut grid_points = vec![0; num_vertices];
+        for (n, out) in at_vertices.iter_mut().enumerate() {
+            let addresses = &self.relative_addresses[n];
+            fill_neighboring_grid_points(&mut grid_points, triplet[n + 1], addresses, bzgrid)?;
+            for (v, &grid_point) in grid_points.iter().enumerate() {
+                let bands = &frequencies[n][grid_point as usize * num_bands[n]..][..num_bands[n]];
+                for (band, &frequency) in bands.iter().enumerate() {
+                    out[band * num_vertices + v] = match self.tp_type {
+                        TpType::Type2 | TpType::Type3 => frequency.max(0.0),
+                        TpType::Type4 => frequency,
+                    };
+                }
+            }
+        }
+        let ranges = [0, 1].map(|n| at_vertices[n].chunks(num_vertices).map(min_max).collect());
+        Ok(VertexFrequencies {
+            frequencies: at_vertices,
+            ranges,
+        })
+    }
+}
+
+fn min_max(values: &[f64]) -> (f64, f64) {
+    values
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), &v| {
+            (if v < min { v } else { min }, if v > max { v } else { max })
+        })
+}
+
+/// Tetrahedron-method integration weights of a triplet at the frequency `f0`.
+///
+/// Each channel in `iw_ch` and `iw_zero` have the shape
+/// `(num_band1, num_band2)`.  Most of the pairs of bands have zero weights.
+/// They are found first by the ranges of the frequencies of the two bands,
+/// without computing the sums and differences at each vertex.
+pub fn integration_weight_at_frequency(
     iw_ch: &mut [&mut [f64]],
     iw_zero: &mut [i8],
-    frequency_points: &[f64],
-    num_band0: i64,
-    tp_relative_grid_address: &TpRelativeGridAddress,
-    triplet: [i64; 3],
-    bzgrid: &BzGridView,
-    frequencies1: &[f64],
-    num_band1: i64,
-    frequencies2: &[f64],
-    num_band2: i64,
-    tp_type: TpType,
-) -> Result<(), BzGridError> {
+    f0: f64,
+    vertices: &DistinctVertices,
+    vertex_frequencies: &VertexFrequencies,
+) {
+    let tp_type = vertices.tp_type;
     debug_assert_eq!(iw_ch.len(), tp_type.num_channels());
-    let nbb = (num_band1 * num_band2) as usize;
-    let nb0 = num_band0 as usize;
-
-    let vertices = triplet_tetrahedra_vertices(tp_relative_grid_address, triplet, bzgrid)?;
-    let mut freq_vertices = new_freq_vertices(vertices[0].len());
-
-    let max_i = max_tetra_channels(tp_type);
-    for b12 in 0..nbb {
-        let b1 = (b12 as i64) / num_band2;
-        let b2 = (b12 as i64) % num_band2;
-        build_freq_vertices(
-            &mut freq_vertices,
-            &vertices,
-            frequencies1,
-            frequencies2,
-            num_band1,
-            num_band2,
-            b1,
-            b2,
-            tp_type,
-        );
-        let bboxes = freq_vertices_bboxes(&freq_vertices, max_i);
-        for j in 0..nb0 {
-            let adrs = j * nbb + b12;
-            let f0 = frequency_points[j];
-            let (ch, iwz) = compute_tetra_channels(f0, &freq_vertices, &bboxes, tp_type);
-            iw_zero[adrs] = iwz;
-            for (k, iw_ch_k) in iw_ch.iter_mut().enumerate() {
-                iw_ch_k[adrs] = ch[k];
+    let signs: &[[f64; 2]] = match tp_type {
+        TpType::Type2 | TpType::Type3 => &[[-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]],
+        TpType::Type4 => &[[-1.0, 1.0]],
+    };
+    let num_vertices = vertices.relative_addresses[0].len();
+    let [freqs1, freqs2] = &vertex_frequencies.frequencies;
+    let [ranges1, ranges2] = &vertex_frequencies.ranges;
+    let num_band2 = ranges2.len();
+    iw_zero.fill(1);
+    for iw in iw_ch.iter_mut() {
+        iw.fill(0.0);
+    }
+    let mut values = vec![0.0; num_vertices];
+    let mut tetrahedra = vec![[0.0; 4]; vertices.tetrahedra.len()];
+    let mut may_have_weight = vec![false; num_band2];
+    for (b1, &(min1, max1)) in ranges1.iter().enumerate() {
+        // f0 is in the range of f1 + f2, f2 - f1 or f1 - f2.  This loop has no
+        // branches so that the compiler can use vector instructions.
+        for (result, &(min2, max2)) in may_have_weight.iter_mut().zip(ranges2) {
+            *result = ((min1 + min2 <= f0) & (f0 <= max1 + max2))
+                | ((min2 - max1 <= f0) & (f0 <= max2 - min1))
+                | ((min1 - max2 <= f0) & (f0 <= max1 - min2));
+        }
+        for b2 in (0..num_band2).filter(|&b2| may_have_weight[b2]) {
+            let f1 = &freqs1[b1 * num_vertices..][..num_vertices];
+            let f2 = &freqs2[b2 * num_vertices..][..num_vertices];
+            let b12 = b1 * num_band2 + b2;
+            let mut g = [0.0; 3];
+            for (g, [sign1, sign2]) in g.iter_mut().zip(signs) {
+                for ((value, &f1), &f2) in values.iter_mut().zip(f1).zip(f2) {
+                    *value = sign1 * f1 + sign2 * f2;
+                }
+                let (min, max) = min_max(&values);
+                if min <= f0 && f0 <= max {
+                    for (tetrahedron, indices) in tetrahedra.iter_mut().zip(&vertices.tetrahedra) {
+                        *tetrahedron = indices.map(|v| values[v]);
+                    }
+                    *g = integration_weight(f0, &tetrahedra, WeightFunction::I);
+                    iw_zero[b12] = 0;
+                }
+            }
+            for (iw, value) in iw_ch.iter_mut().zip(combine_channels(g, tp_type)) {
+                iw[b12] = value;
             }
         }
     }
-    Ok(())
 }
 
-/// Public: tetrahedron-method integration weights for a single triplet,
-/// with the inner `b12` loop parallelised over rayon.  Use this variant
-/// when the outer triplet loop is too small to feed all threads.  The
-/// per-channel slice contract is identical to the serial version.
-pub fn integration_weight_per_triplet_inner_par(
-    iw_ch: &mut [&mut [f64]],
-    iw_zero: &mut [i8],
-    frequency_points: &[f64],
-    num_band0: i64,
-    tp_relative_grid_address: &TpRelativeGridAddress,
-    triplet: [i64; 3],
-    bzgrid: &BzGridView,
-    frequencies1: &[f64],
-    num_band1: i64,
-    frequencies2: &[f64],
-    num_band2: i64,
-    tp_type: TpType,
-) -> Result<(), BzGridError> {
-    debug_assert_eq!(iw_ch.len(), tp_type.num_channels());
-    let nbb = (num_band1 * num_band2) as usize;
-    let nb0 = num_band0 as usize;
-
-    let vertices = triplet_tetrahedra_vertices(tp_relative_grid_address, triplet, bzgrid)?;
-
-    let ch_ptrs: Vec<SyncMutPtr<f64>> = iw_ch
-        .iter_mut()
-        .map(|s| SyncMutPtr(s.as_mut_ptr()))
-        .collect();
-    let iwz_ptr = SyncMutPtr(iw_zero.as_mut_ptr());
-
-    let max_i = max_tetra_channels(tp_type);
-    // SAFETY: for each b12 in 0..nbb the inner j loop writes to offsets
-    // { j * nbb + b12 : j in 0..nb0 } in every per-channel slice and in
-    // iw_zero.  These index sets are pairwise disjoint across different
-    // b12 values, so concurrent writes from different rayon tasks do not
-    // race.  Slice lengths are nb0 * nbb so all offsets are in-bounds.
-    let num_tetra = vertices[0].len();
-    (0..nbb).into_par_iter().for_each_init(
-        || new_freq_vertices(num_tetra),
-        |freq_vertices, b12| {
-            let b1 = (b12 as i64) / num_band2;
-            let b2 = (b12 as i64) % num_band2;
-            build_freq_vertices(
-                freq_vertices,
-                &vertices,
-                frequencies1,
-                frequencies2,
-                num_band1,
-                num_band2,
-                b1,
-                b2,
-                tp_type,
-            );
-            let bboxes = freq_vertices_bboxes(freq_vertices, max_i);
-            for j in 0..nb0 {
-                let adrs = j * nbb + b12;
-                let f0 = frequency_points[j];
-                let (ch, iwz) = compute_tetra_channels(f0, freq_vertices, &bboxes, tp_type);
-                unsafe {
-                    *iwz_ptr.ptr().add(adrs) = iwz;
-                    for (k, ch_ptr) in ch_ptrs.iter().enumerate() {
-                        *ch_ptr.ptr().add(adrs) = ch[k];
-                    }
-                }
-            }
-        },
-    );
-
-    Ok(())
+/// Values of the output channels from the weights g[0], g[1] and g[2] at
+/// f0 = -f1 + f2, f1 - f2 and f1 + f2.  The first `tp_type.num_channels()`
+/// of them are used.
+fn combine_channels(g: [f64; 3], tp_type: TpType) -> [f64; 3] {
+    match tp_type {
+        TpType::Type2 | TpType::Type3 => [g[2], g[0] - g[1], g[0] + g[1] + g[2]],
+        TpType::Type4 => [g[0], 0.0, 0.0],
+    }
 }
 
 /// Public: Gaussian-smeared integration weights for a single triplet.
@@ -282,9 +292,8 @@ pub fn integration_weight_with_sigma_per_triplet_inner_par(
         .collect();
     let iwz_ptr = SyncMutPtr(iw_zero.as_mut_ptr());
 
-    // SAFETY: see the tetrahedron inner_par variant above; the same
-    // disjointedness argument holds (offsets j * nbb + b12 are pairwise
-    // disjoint across b12).
+    // SAFETY: each task writes only the elements j * nbb + b12 of its own b12,
+    // which are different for different b12.
     (0..nbb).into_par_iter().for_each(|b12| {
         let b1 = (b12 as i64) / num_band;
         let b2 = (b12 as i64) % num_band;
@@ -302,146 +311,6 @@ pub fn integration_weight_with_sigma_per_triplet_inner_par(
             }
         }
     });
-}
-
-/// Build the `[2][num_tetra][4]` per-channel BZ-grid vertex indices for
-/// a triplet.  Mirrors `get_triplet_tetrahedra_vertices`.
-fn triplet_tetrahedra_vertices(
-    tp_relative_grid_address: &TpRelativeGridAddress,
-    triplet: [i64; 3],
-    bzgrid: &BzGridView,
-) -> Result<TpVertices, BzGridError> {
-    let num_tetra = tp_relative_grid_address[0].len();
-    let mut vertices: TpVertices = [vec![[0i64; 4]; num_tetra], vec![[0i64; 4]; num_tetra]];
-    for i in 0..2 {
-        for j in 0..num_tetra {
-            fill_neighboring_grid_points(
-                &mut vertices[i][j],
-                triplet[i + 1],
-                &tp_relative_grid_address[i][j],
-                bzgrid,
-            )?;
-        }
-    }
-    Ok(vertices)
-}
-
-/// Fill the `[3][num_tetra][4]` per-channel frequency vertices for a
-/// single `(b1, b2)` band pair.  Mirrors `set_freq_vertices`.
-///
-/// For Type2/Type3 the three channels are `-f1+f2`, `f1-f2`,
-/// `f1+f2` (negative input frequencies are clamped to 0).
-/// For Type4 only channel 0 (`-f1+f2`) is populated.
-fn build_freq_vertices(
-    out: &mut FreqVertices,
-    vertices: &TpVertices,
-    frequencies1: &[f64],
-    frequencies2: &[f64],
-    num_band1: i64,
-    num_band2: i64,
-    b1: i64,
-    b2: i64,
-    tp_type: TpType,
-) {
-    for i in 0..vertices[0].len() {
-        for j in 0..4 {
-            let mut f1 = frequencies1[(vertices[0][i][j] * num_band1 + b1) as usize];
-            let mut f2 = frequencies2[(vertices[1][i][j] * num_band2 + b2) as usize];
-            match tp_type {
-                TpType::Type2 | TpType::Type3 => {
-                    if f1 < 0.0 {
-                        f1 = 0.0;
-                    }
-                    if f2 < 0.0 {
-                        f2 = 0.0;
-                    }
-                    out[0][i][j] = -f1 + f2;
-                    out[1][i][j] = f1 - f2;
-                    out[2][i][j] = f1 + f2;
-                }
-                TpType::Type4 => {
-                    out[0][i][j] = -f1 + f2;
-                }
-            }
-        }
-    }
-}
-
-/// Number of tetrahedron channels to compute for a given `tp_type`.
-fn max_tetra_channels(tp_type: TpType) -> usize {
-    match tp_type {
-        TpType::Type2 | TpType::Type3 => 3,
-        TpType::Type4 => 1,
-    }
-}
-
-/// Per-channel (fmin, fmax) bounding boxes across the tetrahedra's
-/// 4 vertices.  Only the first `max_i` entries are populated.  Hoisted
-/// out of the `f0` loop so the per-`f0` in-tetrahedron test reduces
-/// from a min/max scan over all vertices to a pair of comparisons.
-fn freq_vertices_bboxes(freq_vertices: &FreqVertices, max_i: usize) -> [(f64, f64); 3] {
-    let mut out = [(0.0f64, 0.0f64); 3];
-    for i in 0..max_i {
-        let mut fmin = freq_vertices[i][0][0];
-        let mut fmax = freq_vertices[i][0][0];
-        for j in 0..freq_vertices[i].len() {
-            for k in 0..4 {
-                let v = freq_vertices[i][j][k];
-                if fmin > v {
-                    fmin = v;
-                }
-                if fmax < v {
-                    fmax = v;
-                }
-            }
-        }
-        out[i] = (fmin, fmax);
-    }
-    out
-}
-
-/// Compute g[0..max_i] and the iw_zero flag for one (f0, freq_vertices).
-/// Mirrors `set_g`.  `bboxes[i]` must hold the (fmin, fmax) of
-/// `freq_vertices[i]` for every `i in 0..max_i`.  Returns `(g, iw_zero)`
-/// where `iw_zero == 1` means every populated `g[i]` is exactly zero.
-fn compute_g(
-    f0: f64,
-    freq_vertices: &FreqVertices,
-    bboxes: &[(f64, f64); 3],
-    max_i: usize,
-) -> ([f64; 3], i8) {
-    let mut g = [0.0f64; 3];
-    let mut iw_zero: i8 = 1;
-    for i in 0..max_i {
-        let (fmin, fmax) = bboxes[i];
-        if fmin <= f0 && f0 <= fmax {
-            g[i] = integration_weight(f0, &freq_vertices[i], WeightFunction::I);
-            iw_zero = 0;
-        } else {
-            g[i] = 0.0;
-        }
-    }
-    (g, iw_zero)
-}
-
-/// Pure helper: combine tetrahedron g-values into the per-channel output
-/// slots for a single `(f0, freq_vertices)`.  The first
-/// `tp_type.num_channels()` entries of the returned array are meaningful;
-/// trailing entries are 0.0 padding.  No side effects.
-fn compute_tetra_channels(
-    f0: f64,
-    freq_vertices: &FreqVertices,
-    bboxes: &[(f64, f64); 3],
-    tp_type: TpType,
-) -> ([f64; 3], i8) {
-    let max_i = max_tetra_channels(tp_type);
-    let (g, iwz) = compute_g(f0, freq_vertices, bboxes, max_i);
-    let ch = match tp_type {
-        TpType::Type2 => [g[2], g[0] - g[1], 0.0],
-        TpType::Type3 => [g[2], g[0] - g[1], g[0] + g[1] + g[2]],
-        TpType::Type4 => [g[0], 0.0, 0.0],
-    };
-    (ch, iwz)
 }
 
 /// Pure helper: compute the per-channel Gaussian-smeared values and the
@@ -468,12 +337,7 @@ fn compute_sigma_channels(
             let g0 = gaussian(f0 + f1 - f2, sigma);
             let g1 = gaussian(f0 - f1 + f2, sigma);
             let g2 = gaussian(f0 - f1 - f2, sigma);
-            let ch = match tp_type {
-                TpType::Type2 => [g2, g0 - g1, 0.0],
-                TpType::Type3 => [g2, g0 - g1, g0 + g1 + g2],
-                TpType::Type4 => unreachable!(),
-            };
-            (ch, 0)
+            (combine_channels([g0, g1, g2], tp_type), 0)
         }
         TpType::Type4 => {
             if cutoff > 0.0 && (f0 + f1 - f2).abs() > cutoff {
@@ -706,32 +570,5 @@ mod tests {
         );
         assert_eq!(iw, vec![0.0]);
         assert_eq!(iw_zero[0], 1);
-    }
-
-    #[test]
-    fn tetra_channels_of_repeated_set_are_unchanged() {
-        // Two copies of the same 24 tetrahedra give the channels of one.
-        let mut single = new_freq_vertices(24);
-        for (i, channel) in single.iter_mut().enumerate() {
-            for (j, tetra) in channel.iter_mut().enumerate() {
-                let x = (i * 24 + j) as f64;
-                *tetra = [x.sin(), 1.0 + x.cos(), 0.5 * (2.0 * x).sin(), 2.0 - x.cos()];
-            }
-        }
-        let doubled: FreqVertices =
-            std::array::from_fn(|i| single[i].iter().chain(single[i].iter()).copied().collect());
-        let bb_single = freq_vertices_bboxes(&single, 3);
-        let bb_doubled = freq_vertices_bboxes(&doubled, 3);
-        assert_eq!(bb_single, bb_doubled);
-        for f0 in [-1.0, 0.2, 0.9, 1.6, 3.5] {
-            for tp in [TpType::Type2, TpType::Type3, TpType::Type4] {
-                let (ch1, z1) = compute_tetra_channels(f0, &single, &bb_single, tp);
-                let (ch2, z2) = compute_tetra_channels(f0, &doubled, &bb_doubled, tp);
-                assert_eq!(z1, z2);
-                for k in 0..3 {
-                    assert!((ch1[k] - ch2[k]).abs() < 1e-14, "{f0} {tp:?} {k}");
-                }
-            }
-        }
     }
 }

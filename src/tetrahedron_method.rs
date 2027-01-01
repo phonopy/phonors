@@ -211,20 +211,25 @@ fn get_integration_weight(
     debug_assert!(tetrahedra_omegas.len() % 24 == 0);
     let mut sum = 0.0;
     for tetra_omegas in tetrahedra_omegas {
-        let mut v = *tetra_omegas;
-        let ci = sort_omegas(&mut v);
         // omega equal to a vertex goes to the branch above it, whose
-        // value there is the limit from above.
-        if omega < v[0] {
-            sum += ij(0, ci, omega, &v) * gn(0, omega, &v);
-        } else if omega < v[1] {
-            sum += ij(1, ci, omega, &v) * gn(1, omega, &v);
-        } else if omega < v[2] {
-            sum += ij(2, ci, omega, &v) * gn(2, omega, &v);
-        } else if omega < v[3] {
-            sum += ij(3, ci, omega, &v) * gn(3, omega, &v);
+        // value there is the limit from above.  The functions of the cases 0
+        // and 4 are constant.  Most of the tetrahedra are in these cases, and
+        // the vertices are sorted only for the others.
+        let mut v = *tetra_omegas;
+        if v.iter().all(|&v| omega < v) {
+            sum += ij(0, 0, omega, &v) * gn(0, omega, &v);
+        } else if v.iter().all(|&v| omega >= v) {
+            sum += ij(4, 0, omega, &v) * gn(4, omega, &v);
         } else {
-            sum += ij(4, ci, omega, &v) * gn(4, omega, &v);
+            let ci = sort_omegas(&mut v);
+            let case = if omega < v[1] {
+                1
+            } else if omega < v[2] {
+                2
+            } else {
+                3
+            };
+            sum += ij(case, ci, omega, &v) * gn(case, omega, &v);
         }
     }
     // 6.0 for 24 tetrahedra, so that case is unchanged bit for bit.
@@ -740,6 +745,15 @@ mod tests {
         // I branch: gn = 0.0 above highest → weight = 0.
         let w = integration_weight(5.0, &to, WeightFunction::I);
         assert!(w.abs() < 1e-12);
+    }
+
+    #[test]
+    fn integration_weight_at_equal_vertices_is_that_above_them() {
+        let omegas = vec![[1.0; 4]; 24];
+        assert_eq!(integration_weight(1.0, &omegas, WeightFunction::I), 0.0);
+        let above = integration_weight(1.5, &omegas, WeightFunction::J);
+        assert!(above > 0.0);
+        assert_eq!(integration_weight(1.0, &omegas, WeightFunction::J), above);
     }
 
     #[test]
