@@ -209,10 +209,8 @@ fn swap_blocks_ab(fc4: &mut [f64], adrs: usize, adrs_t: usize) {
 ///
 /// `fc4` has layout `(n_patom, n_satom, n_satom, n_satom, 3, 3, 3, 3)`. This
 /// is the only transpose needed by the compact acoustic-sum-rule recipe
-/// (which then applies mean-subtraction directly on dims 1, 2, 3). `t_type`
-/// mirrors [`crate::fc3::transpose_compact_fc3`]; only `t_type == 0` (swap dim
-/// 0 <-> dim 1) is implemented, other values are no-ops. The swap crosses
-/// primitive slabs via `s2pp`/`p2s`/`nsym_list`/`perms`.  As in
+/// (which then applies mean-subtraction directly on dims 1, 2, 3). The swap
+/// crosses primitive slabs via `s2pp`/`p2s`/`nsym_list`/`perms`.  As in
 /// [`crate::fc2::set_index_permutation_symmetry_compact_fc`], each pair of
 /// 81-element blocks is visited twice and swapped only when `adrs <= adrs_t`.
 /// A block with `adrs == adrs_t` is its own counterpart, and its elements are
@@ -225,11 +223,7 @@ pub(crate) fn transpose_compact_fc4(
     perms: &[i64],
     n_satom: usize,
     n_patom: usize,
-    t_type: i64,
 ) {
-    if t_type != 0 {
-        return;
-    }
     let n1 = n_satom;
     let n2 = n1 * n1;
     let n3 = n2 * n1;
@@ -729,7 +723,6 @@ mod tests {
             &supercell.perms,
             N_SATOM,
             N_PATOM,
-            0,
         );
         for (index, value) in fc4.iter().enumerate() {
             let (block, abcd) = (index / 81, index % 81);
@@ -754,8 +747,8 @@ mod tests {
         let perms: Vec<i64> = (0..n as i64).collect();
         let mut fc4 = seeded(n * n * n * n * 81, 11, 73, 36.0);
         let original = fc4.clone();
-        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n, 0);
-        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n, 0);
+        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n);
+        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n);
         for (a, b) in original.iter().zip(fc4.iter()) {
             assert!((a - b).abs() < 1e-15);
         }
@@ -802,7 +795,7 @@ mod tests {
             }
         }
         let mut fc4 = original.clone();
-        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n, 0);
+        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n);
         for (a, b) in expected.iter().zip(fc4.iter()) {
             assert!((a - b).abs() < 1e-15);
         }

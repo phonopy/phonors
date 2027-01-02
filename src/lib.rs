@@ -4634,7 +4634,6 @@ fn py_transpose_compact_fc3<'py>(
     s2pp_map: PyReadonlyArray1<'py, i64>,
     p2s_map: PyReadonlyArray1<'py, i64>,
     nsym_list: PyReadonlyArray1<'py, i64>,
-    t_type: i64,
 ) -> PyResult<()> {
     let fc3_shape = fc3.shape();
     let n_patom = fc3_shape[0];
@@ -4674,7 +4673,6 @@ fn py_transpose_compact_fc3<'py>(
             perms_slice,
             n_satom,
             n_patom,
-            t_type,
         );
     });
     Ok(())
@@ -4829,7 +4827,6 @@ fn py_transpose_compact_fc4<'py>(
     s2pp_map: PyReadonlyArray1<'py, i64>,
     p2s_map: PyReadonlyArray1<'py, i64>,
     nsym_list: PyReadonlyArray1<'py, i64>,
-    t_type: i64,
 ) -> PyResult<()> {
     let shape = fc4.shape().to_vec();
     if shape.len() != 8 {
@@ -4874,7 +4871,6 @@ fn py_transpose_compact_fc4<'py>(
             perms_slice,
             n_satom,
             n_patom,
-            t_type,
         );
     });
     Ok(())

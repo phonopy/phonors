@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   point instead.
 - **Breaking.** `release_collision_scratch`.  There are no work arrays to
   free any more.
+- **Breaking.** The argument `t_type` of `transpose_compact_fc3` and
+  `transpose_compact_fc4`.  They always transpose the first two atoms, as
+  they did with `t_type=0`.  The other transposes of `transpose_compact_fc3`,
+  `t_type` 1 and 2, are removed.
 
 ### Fixed
 - `transpose_compact_fc`, `transpose_compact_fc3` and `transpose_compact_fc4`
