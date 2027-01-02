@@ -58,9 +58,7 @@ type XyzBlock = [[Cmplx; 9]; 3];
 /// parts and then the imaginary parts.
 ///
 /// They are in separate arrays, because the sums are faster than with
-/// `[Cmplx; 9]`.  This is an array and not a struct, because `vec!` then asks
-/// the allocator for zeroed memory instead of writing the zeros.  This saves
-/// time only when C is large.
+/// `[Cmplx; 9]`.
 pub type YzBlock = [[f64; 9]; 2];
 
 /// `sum += phase * tensor`.
@@ -135,7 +133,7 @@ pub fn get_positions(atom_triplets: &AtomTriplets) -> Vec<Vec3D> {
 }
 
 impl Fc3AtQ0 {
-    /// Do the sums that are common to the triplets of q0.
+    /// Compute C (`fc3_at_bands`), which is common to the triplets of q0.
     ///
     /// `eigvecs0` is e0 of the bands to compute, `[band][component]`.
     pub fn new(
@@ -175,10 +173,13 @@ impl Fc3AtQ0 {
             })
             .collect();
 
-        // Divide C into the parts of each jk, `[jk][band][lbar]`.
-        let num_lbars = lbars.iter().map(Vec::len).sum();
+        // Divide C into the parts of each jk, `[jk][band][lbar]`.  The zeros of
+        // C are written in parallel, because on Linux `vec!` took longer than
+        // the calculation of C when there are few atoms.
+        let num_lbars: usize = lbars.iter().map(Vec::len).sum();
         let num_band0 = eigvecs0.len() / (num_patom * 3);
-        let mut fc3_at_bands = vec![[[0.0; 9]; 2]; num_band0 * num_lbars];
+        let mut fc3_at_bands: Vec<YzBlock> =
+            rayon::iter::repeat_n([[0.0; 9]; 2], num_band0 * num_lbars).collect();
         let mut parts: Vec<Vec<&mut [YzBlock]>> = lbars.iter().map(|_| Vec::new()).collect();
         for fc3_at_band in fc3_at_bands.chunks_mut(num_lbars) {
             let mut rest = fc3_at_band;
@@ -200,11 +201,17 @@ impl Fc3AtQ0 {
         }
     }
 
-    /// Write M, `[jk]`, in `sums[2]`, and the results of the first two sums over
-    /// lbar in `sums[0]` and `sums[1]`.
+    /// Number of the elements of each of `sums` of `sum_over_lbar`.
+    pub fn sizes_of_sums(&self) -> [usize; 3] {
+        self.lbar_sums.each_ref().map(|sum| sum.num_results)
+    }
+
+    /// Sum C (`fc3_at_bands`) of one band over lbar to compute M at one q1.
     ///
-    /// `s0` is the index of the band, and `address1` is m' of q1.  The first
-    /// `num_done` sums are not done.  Their results must be in `sums`.
+    /// M, `[jk]`, is written in `sums[2]`, and the results of the first two sums
+    /// in `sums[0]` and `sums[1]`.  `s0` is the index of the band, and
+    /// `address1` is m' of q1.  The first `num_done` sums are not done.  Their
+    /// results must be in `sums`.
     pub fn sum_over_lbar(
         &self,
         sums: &mut [Vec<YzBlock>; 3],

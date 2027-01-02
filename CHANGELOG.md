@@ -8,13 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Breaking.** `pp_collision`, `pp_collision_with_sigma` and
-  `collision_at_grid_point` no longer take `symmetrize_fc3_q`.
-  `interaction` still takes it.
+- **Breaking.** `collision_at_grid_point` no longer takes
+  `symmetrize_fc3_q`.  `interaction` still takes it.
+- `collision_at_grid_point` frees its work arrays before it returns.  The
+  threads kept them until the end of the process.
 
 ### Removed
-- **Breaking.** `collision_at_grid_points_batched`.  Call
-  `collision_at_grid_point` for each grid point instead.
+- **Breaking.** `collision_at_grid_points_batched`, `pp_collision` and
+  `pp_collision_with_sigma`.  Call `collision_at_grid_point` for each grid
+  point instead.
+- **Breaking.** `release_collision_scratch`.  There are no work arrays to
+  free any more.
 
 ## [0.10.0] - 2026-12-25
 
