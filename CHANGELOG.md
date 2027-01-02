@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-02
+
 ### Changed
 - **Breaking.** `collision_at_grid_point` no longer takes
   `symmetrize_fc3_q`.  `interaction` still takes it.
-- `collision_at_grid_point` frees its work arrays before it returns.  The
-  threads kept them until the end of the process.
+- `collision_at_grid_point` is faster.  The triplets of a grid point share
+  q0, so most of the sum over the pairs of supercell atoms, and the sum
+  with the eigenvectors at q0, are done once for the grid point.  The work
+  arrays of a thread grow with the square of the number of atoms in the
+  primitive cell, not with its cube.
+- `interaction` and `reciprocal_to_normal_squared` are faster.  The sums
+  over the components of the eigenvectors are done as matrix products.
 
 ### Removed
 - **Breaking.** `collision_at_grid_points_batched`, `pp_collision` and
@@ -233,7 +240,8 @@ Initial public release.  Provides the Rust kernel set used by
 `abi3-py310` wheels for Linux x86_64 / aarch64, macOS x86_64 /
 arm64, and Windows x86_64.
 
-[Unreleased]: https://github.com/phonopy/phonors/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/phonopy/phonors/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/phonopy/phonors/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/phonopy/phonors/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/phonopy/phonors/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/phonopy/phonors/compare/v0.8.0...v0.9.0
