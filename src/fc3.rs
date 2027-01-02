@@ -159,8 +159,11 @@ pub(crate) fn set_permutation_symmetry_fc3(fc3: &mut [f64], num_atom: usize) {
 /// `c/fc3.c`.  Types 0 and 1 require symmetry information (`p2s`,
 /// `s2pp`, `nsym_list`, `perms`) because one of the swapped indices
 /// runs over supercell atoms, while the compact layout only stores
-/// primitive-cell atoms in dim 0; the swap crosses slabs and is
-/// serialised via a `done` table.
+/// primitive-cell atoms in dim 0; the swap crosses slabs.  As in
+/// [`crate::fc2::set_index_permutation_symmetry_compact_fc`], each pair of
+/// 27-element blocks is visited twice and swapped only when `adrs <= adrs_t`.
+/// A block with `adrs == adrs_t` is its own counterpart, and its elements are
+/// transposed in place.
 pub(crate) fn transpose_compact_fc3(
     fc3: &mut [f64],
     p2s: &[i64],
@@ -190,28 +193,26 @@ fn transpose_compact_fc3_type01(
     n_patom: usize,
     t_type: i64,
 ) {
-    let mut done = vec![false; n_satom * n_patom];
     for i_p in 0..n_patom {
         let i = p2s[i_p] as usize;
         for j in 0..n_satom {
-            if done[i_p * n_satom + j] {
-                continue;
-            }
             let j_p = s2pp[j] as usize;
             let nsym = nsym_list[j] as usize;
             let i_trans = perms[nsym * n_satom + i] as usize;
-            done[i_p * n_satom + j] = true;
-            done[j_p * n_satom + i_trans] = true;
             for k in 0..n_satom {
                 let k_trans = perms[nsym * n_satom + k] as usize;
                 if t_type == 0 {
                     let adrs = (i_p * n_satom * n_satom + j * n_satom + k) * 27;
                     let adrs_t = (j_p * n_satom * n_satom + i_trans * n_satom + k_trans) * 27;
-                    swap_blocks_lm(fc3, adrs, adrs_t);
+                    if adrs <= adrs_t {
+                        swap_blocks_lm(fc3, adrs, adrs_t);
+                    }
                 } else {
                     let adrs = (i_p * n_satom * n_satom + k * n_satom + j) * 27;
                     let adrs_t = (j_p * n_satom * n_satom + k_trans * n_satom + i_trans) * 27;
-                    swap_blocks_ln(fc3, adrs, adrs_t);
+                    if adrs <= adrs_t {
+                        swap_blocks_ln(fc3, adrs, adrs_t);
+                    }
                 }
             }
         }
@@ -472,6 +473,7 @@ pub(crate) fn rotate_delta_fc2s(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fc2::tests::{Supercell, N_PATOM, N_SATOM};
 
     fn identity_rot() -> [f64; 9] {
         [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
@@ -600,6 +602,43 @@ mod tests {
         );
         for (a, b) in original.iter().zip(fc3.iter()) {
             assert!((a - b).abs() < 1e-15);
+        }
+    }
+
+    /// The transpose in place is equal to that by the definition, which is
+    /// fc3[i, j, k, l, m, n] -> fc3[j, i, k, m, l, n] for type 0 and
+    /// fc3[k, j, i, n, m, l] for type 1.
+    #[test]
+    fn transpose_compact_fc3_type01_matches_definition() {
+        let supercell = Supercell::new();
+        let size = N_PATOM * N_SATOM * N_SATOM * 27;
+        let original: Vec<f64> = (0..size).map(|n| n as f64).collect();
+        for t_type in [0, 1] {
+            let mut fc3 = original.clone();
+            transpose_compact_fc3(
+                &mut fc3,
+                &supercell.p2s,
+                &supercell.s2pp,
+                &supercell.nsym_list,
+                &supercell.perms,
+                N_SATOM,
+                N_PATOM,
+                t_type,
+            );
+            for (index, value) in fc3.iter().enumerate() {
+                let (block, lmn) = (index / 27, index % 27);
+                let [l, m, n] = [lmn / 9, lmn / 3 % 3, lmn % 3];
+                let i = supercell.p2s[block / (N_SATOM * N_SATOM)] as usize;
+                let [j, k] = [block / N_SATOM % N_SATOM, block % N_SATOM];
+                let ((a_p, [b, c]), lmn) = if t_type == 0 {
+                    (supercell.compact_indices(j, [i, k]), [m, l, n])
+                } else {
+                    (supercell.compact_indices(k, [j, i]), [n, m, l])
+                };
+                let expected = original
+                    [((a_p * N_SATOM + b) * N_SATOM + c) * 27 + lmn[0] * 9 + lmn[1] * 3 + lmn[2]];
+                assert_eq!(*value, expected, "type {t_type}, i={i} j={j} k={k}");
+            }
         }
     }
 

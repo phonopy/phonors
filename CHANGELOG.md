@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking.** `release_collision_scratch`.  There are no work arrays to
   free any more.
 
+### Fixed
+- `transpose_compact_fc`, `transpose_compact_fc3` and `transpose_compact_fc4`
+  did not transpose the elements for two atoms whose distance is half a
+  lattice vector of the supercell.  Compact force constants therefore kept a
+  drift after the symmetrization, also by `perm_trans_symmetrize_compact_fc`,
+  when the number of primitive cells in the supercell was even (#60).
+
 ## [0.10.0] - 2026-12-25
 
 ### Changed
