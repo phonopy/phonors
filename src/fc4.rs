@@ -209,11 +209,12 @@ fn swap_blocks_ab(fc4: &mut [f64], adrs: usize, adrs_t: usize) {
 ///
 /// `fc4` has layout `(n_patom, n_satom, n_satom, n_satom, 3, 3, 3, 3)`. This
 /// is the only transpose needed by the compact acoustic-sum-rule recipe
-/// (which then applies mean-subtraction directly on dims 1, 2, 3). `t_type`
-/// mirrors [`crate::fc3::transpose_compact_fc3`]; only `t_type == 0` (swap dim
-/// 0 <-> dim 1) is implemented, other values are no-ops. The swap crosses
-/// primitive slabs via `s2pp`/`p2s`/`nsym_list`/`perms` and is serialised by a
-/// `done` table.
+/// (which then applies mean-subtraction directly on dims 1, 2, 3). The swap
+/// crosses primitive slabs via `s2pp`/`p2s`/`nsym_list`/`perms`.  As in
+/// [`crate::fc2::set_index_permutation_symmetry_compact_fc`], each pair of
+/// 81-element blocks is visited twice and swapped only when `adrs <= adrs_t`.
+/// A block with `adrs == adrs_t` is its own counterpart, and its elements are
+/// transposed in place.
 pub(crate) fn transpose_compact_fc4(
     fc4: &mut [f64],
     p2s: &[i64],
@@ -222,33 +223,25 @@ pub(crate) fn transpose_compact_fc4(
     perms: &[i64],
     n_satom: usize,
     n_patom: usize,
-    t_type: i64,
 ) {
-    if t_type != 0 {
-        return;
-    }
     let n1 = n_satom;
     let n2 = n1 * n1;
     let n3 = n2 * n1;
-    let mut done = vec![false; n_satom * n_patom];
     for i_p in 0..n_patom {
         let i = p2s[i_p] as usize;
         for j in 0..n_satom {
-            if done[i_p * n_satom + j] {
-                continue;
-            }
             let j_p = s2pp[j] as usize;
             let off = nsym_list[j] as usize * n_satom;
             let i_trans = perms[off + i] as usize;
-            done[i_p * n_satom + j] = true;
-            done[j_p * n_satom + i_trans] = true;
             for k in 0..n_satom {
                 let k_trans = perms[off + k] as usize;
                 for l in 0..n_satom {
                     let l_trans = perms[off + l] as usize;
                     let adrs = (i_p * n3 + j * n2 + k * n1 + l) * 81;
                     let adrs_t = (j_p * n3 + i_trans * n2 + k_trans * n1 + l_trans) * 81;
-                    swap_blocks_ab(fc4, adrs, adrs_t);
+                    if adrs <= adrs_t {
+                        swap_blocks_ab(fc4, adrs, adrs_t);
+                    }
                 }
             }
         }
@@ -605,6 +598,7 @@ pub(crate) fn reciprocal_to_normal_fc4(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fc2::tests::{Supercell, N_PATOM, N_SATOM};
 
     fn seeded(size: usize, mult: usize, modulo: usize, shift: f64) -> Vec<f64> {
         (0..size)
@@ -713,6 +707,35 @@ mod tests {
         }
     }
 
+    /// The transpose in place is equal to that by the definition,
+    /// fc4[i, j, k, l, a, b, c, d] -> fc4[j, i, k, l, b, a, c, d].
+    #[test]
+    fn transpose_compact_fc4_dim01_matches_definition() {
+        let supercell = Supercell::new();
+        let size = N_PATOM * N_SATOM.pow(3) * 81;
+        let original: Vec<f64> = (0..size).map(|n| n as f64).collect();
+        let mut fc4 = original.clone();
+        transpose_compact_fc4(
+            &mut fc4,
+            &supercell.p2s,
+            &supercell.s2pp,
+            &supercell.nsym_list,
+            &supercell.perms,
+            N_SATOM,
+            N_PATOM,
+        );
+        for (index, value) in fc4.iter().enumerate() {
+            let (block, abcd) = (index / 81, index % 81);
+            let [a, b, cd] = [abcd / 27, abcd / 9 % 3, abcd % 9];
+            let i = supercell.p2s[block / N_SATOM.pow(3)] as usize;
+            let j = block / (N_SATOM * N_SATOM) % N_SATOM;
+            let [k, l] = [block / N_SATOM % N_SATOM, block % N_SATOM];
+            let (j_p, [i, k, l]) = supercell.compact_indices(j, [i, k, l]);
+            let block = ((j_p * N_SATOM + i) * N_SATOM + k) * N_SATOM + l;
+            assert_eq!(*value, original[block * 81 + b * 27 + a * 9 + cd]);
+        }
+    }
+
     #[test]
     fn transpose_compact_fc4_dim01_is_involution() {
         // Trivial symmetry (n_patom == n_satom, identity perms): applying the
@@ -724,8 +747,8 @@ mod tests {
         let perms: Vec<i64> = (0..n as i64).collect();
         let mut fc4 = seeded(n * n * n * n * 81, 11, 73, 36.0);
         let original = fc4.clone();
-        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n, 0);
-        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n, 0);
+        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n);
+        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n);
         for (a, b) in original.iter().zip(fc4.iter()) {
             assert!((a - b).abs() < 1e-15);
         }
@@ -772,7 +795,7 @@ mod tests {
             }
         }
         let mut fc4 = original.clone();
-        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n, 0);
+        transpose_compact_fc4(&mut fc4, &p2s, &s2pp, &nsym_list, &perms, n, n);
         for (a, b) in expected.iter().zip(fc4.iter()) {
             assert!((a - b).abs() < 1e-15);
         }

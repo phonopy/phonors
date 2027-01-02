@@ -147,20 +147,18 @@ pub(crate) fn set_permutation_symmetry_fc3(fc3: &mut [f64], num_atom: usize) {
     });
 }
 
-/// Transpose two spatial indices of a compact fc3 in place.
+/// Transpose dims 0 and 1 of a compact fc3 in place.
 ///
-/// `fc3` has layout `[n_patom, n_satom, n_satom, 3, 3, 3]`.  The
-/// variants are:
-/// * `t_type = 0`: swap dim 0 and dim 1
-/// * `t_type = 1`: swap dim 0 and dim 2
-/// * `t_type = 2`: swap dim 1 and dim 2
-///
-/// Other values are no-ops, matching `fc3_transpose_compact_fc3` in
-/// `c/fc3.c`.  Types 0 and 1 require symmetry information (`p2s`,
-/// `s2pp`, `nsym_list`, `perms`) because one of the swapped indices
-/// runs over supercell atoms, while the compact layout only stores
-/// primitive-cell atoms in dim 0; the swap crosses slabs and is
-/// serialised via a `done` table.
+/// `fc3` has layout `[n_patom, n_satom, n_satom, 3, 3, 3]`.  This is the only
+/// transpose needed to apply the acoustic sum rule to compact fc3, because
+/// dims 1 and 2 run over all supercell atoms and are summed directly.
+/// Dim 0 has only the atoms of the primitive cell, so the counterpart of
+/// `(i_p, j, k)` is found by the pure translation that maps `j` to the
+/// primitive cell (`p2s`, `s2pp`, `nsym_list`, `perms`).  As in
+/// [`crate::fc2::set_index_permutation_symmetry_compact_fc`], each pair of
+/// 27-element blocks is visited twice and swapped only when `adrs <= adrs_t`.
+/// A block with `adrs == adrs_t` is its own counterpart, and its elements are
+/// transposed in place.
 pub(crate) fn transpose_compact_fc3(
     fc3: &mut [f64],
     p2s: &[i64],
@@ -169,49 +167,21 @@ pub(crate) fn transpose_compact_fc3(
     perms: &[i64],
     n_satom: usize,
     n_patom: usize,
-    t_type: i64,
 ) {
-    match t_type {
-        0 | 1 => {
-            transpose_compact_fc3_type01(fc3, p2s, s2pp, nsym_list, perms, n_satom, n_patom, t_type)
-        }
-        2 => transpose_compact_fc3_type2(fc3, n_satom, n_patom),
-        _ => {}
-    }
-}
-
-fn transpose_compact_fc3_type01(
-    fc3: &mut [f64],
-    p2s: &[i64],
-    s2pp: &[i64],
-    nsym_list: &[i64],
-    perms: &[i64],
-    n_satom: usize,
-    n_patom: usize,
-    t_type: i64,
-) {
-    let mut done = vec![false; n_satom * n_patom];
+    let n1 = n_satom;
+    let n2 = n1 * n1;
     for i_p in 0..n_patom {
         let i = p2s[i_p] as usize;
         for j in 0..n_satom {
-            if done[i_p * n_satom + j] {
-                continue;
-            }
             let j_p = s2pp[j] as usize;
-            let nsym = nsym_list[j] as usize;
-            let i_trans = perms[nsym * n_satom + i] as usize;
-            done[i_p * n_satom + j] = true;
-            done[j_p * n_satom + i_trans] = true;
+            let off = nsym_list[j] as usize * n_satom;
+            let i_trans = perms[off + i] as usize;
             for k in 0..n_satom {
-                let k_trans = perms[nsym * n_satom + k] as usize;
-                if t_type == 0 {
-                    let adrs = (i_p * n_satom * n_satom + j * n_satom + k) * 27;
-                    let adrs_t = (j_p * n_satom * n_satom + i_trans * n_satom + k_trans) * 27;
+                let k_trans = perms[off + k] as usize;
+                let adrs = (i_p * n2 + j * n1 + k) * 27;
+                let adrs_t = (j_p * n2 + i_trans * n1 + k_trans) * 27;
+                if adrs <= adrs_t {
                     swap_blocks_lm(fc3, adrs, adrs_t);
-                } else {
-                    let adrs = (i_p * n_satom * n_satom + k * n_satom + j) * 27;
-                    let adrs_t = (j_p * n_satom * n_satom + k_trans * n_satom + i_trans) * 27;
-                    swap_blocks_ln(fc3, adrs, adrs_t);
                 }
             }
         }
@@ -219,7 +189,6 @@ fn transpose_compact_fc3_type01(
 }
 
 // Swap two 27-blocks with index permutation (l, m, n) <-> (m, l, n).
-// Mirrors the t_type = 0 branch of the C reference.
 fn swap_blocks_lm(fc3: &mut [f64], adrs: usize, adrs_t: usize) {
     let mut elem_src = [0.0f64; 27];
     let mut elem_dst = [0.0f64; 27];
@@ -243,75 +212,6 @@ fn swap_blocks_lm(fc3: &mut [f64], adrs: usize, adrs_t: usize) {
             }
         }
     }
-}
-
-// Swap two 27-blocks with index permutation (l, m, n) <-> (n, m, l).
-// Mirrors the t_type = 1 branch of the C reference.
-fn swap_blocks_ln(fc3: &mut [f64], adrs: usize, adrs_t: usize) {
-    let mut elem_src = [0.0f64; 27];
-    let mut elem_dst = [0.0f64; 27];
-    elem_src.copy_from_slice(&fc3[adrs..adrs + 27]);
-    elem_dst.copy_from_slice(&fc3[adrs_t..adrs_t + 27]);
-    if adrs != adrs_t {
-        for l in 0..3 {
-            for m in 0..3 {
-                for n in 0..3 {
-                    // fc3[adrs][l, m, n] = fc3[adrs_t][n, m, l]
-                    fc3[adrs + l * 9 + m * 3 + n] = elem_dst[n * 9 + m * 3 + l];
-                }
-            }
-        }
-    }
-    for l in 0..3 {
-        for m in 0..3 {
-            for n in 0..3 {
-                // fc3[adrs_t][n, m, l] = elem_src[l, m, n]
-                fc3[adrs_t + n * 9 + m * 3 + l] = elem_src[l * 9 + m * 3 + n];
-            }
-        }
-    }
-}
-
-fn transpose_compact_fc3_type2(fc3: &mut [f64], n_satom: usize, n_patom: usize) {
-    let stride_ip = n_satom * n_satom * 27;
-    let fc3_ptr = SyncMutPtr(fc3.as_mut_ptr());
-    // Different i_p slabs are disjoint, so parallelize over i_p.
-    (0..n_patom).into_par_iter().for_each(|i_p| {
-        let base_ip = i_p * stride_ip;
-        for j in 0..n_satom {
-            for k in j..n_satom {
-                let adrs = base_ip + (j * n_satom + k) * 27;
-                let adrs_t = base_ip + (k * n_satom + j) * 27;
-                let mut elem_src = [0.0f64; 27];
-                let mut elem_dst = [0.0f64; 27];
-                unsafe {
-                    let p = fc3_ptr.ptr();
-                    for off in 0..27 {
-                        elem_src[off] = *p.add(adrs + off);
-                        elem_dst[off] = *p.add(adrs_t + off);
-                    }
-                    if k != j {
-                        for l in 0..3 {
-                            for m in 0..3 {
-                                for n in 0..3 {
-                                    // fc3[adrs][l, m, n] = fc3[adrs_t][l, n, m]
-                                    *p.add(adrs + l * 9 + m * 3 + n) = elem_dst[l * 9 + n * 3 + m];
-                                }
-                            }
-                        }
-                    }
-                    for l in 0..3 {
-                        for m in 0..3 {
-                            for n in 0..3 {
-                                // fc3[adrs_t][l, n, m] = elem_src[l, m, n]
-                                *p.add(adrs_t + l * 9 + n * 3 + m) = elem_src[l * 9 + m * 3 + n];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
 }
 
 /// Enforce permutation symmetry on a compact fc3 in place.
@@ -472,6 +372,7 @@ pub(crate) fn rotate_delta_fc2s(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fc2::tests::{Supercell, N_PATOM, N_SATOM};
 
     fn identity_rot() -> [f64; 9] {
         [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
@@ -576,55 +477,49 @@ mod tests {
         }
     }
 
+    /// The transpose in place is equal to that by the definition,
+    /// fc3[i, j, k, l, m, n] -> fc3[j, i, k, m, l, n].
     #[test]
-    fn transpose_compact_fc3_type2_is_involution() {
-        // type=2 swaps dim 1 <-> dim 2 along with the (m <-> n) inner
-        // swap.  Applied twice, fc3 must return to its original state.
-        let n_patom = 2;
-        let n_satom = 3;
-        let mut fc3 = vec![0.0f64; n_patom * n_satom * n_satom * 27];
-        for (i, v) in fc3.iter_mut().enumerate() {
-            *v = ((i * 11) % 73) as f64 - 36.0;
-        }
-        let original = fc3.clone();
-        // Args for t_type=2 are ignored by that branch.
-        let p2s = [0i64, 1];
-        let s2pp = [0i64, 1, 0];
-        let nsym_list = [0i64; 3];
-        let perms = [0i64, 1, 2];
+    fn transpose_compact_fc3_matches_definition() {
+        let supercell = Supercell::new();
+        let size = N_PATOM * N_SATOM * N_SATOM * 27;
+        let original: Vec<f64> = (0..size).map(|n| n as f64).collect();
+        let mut fc3 = original.clone();
         transpose_compact_fc3(
-            &mut fc3, &p2s, &s2pp, &nsym_list, &perms, n_satom, n_patom, 2,
+            &mut fc3,
+            &supercell.p2s,
+            &supercell.s2pp,
+            &supercell.nsym_list,
+            &supercell.perms,
+            N_SATOM,
+            N_PATOM,
         );
-        transpose_compact_fc3(
-            &mut fc3, &p2s, &s2pp, &nsym_list, &perms, n_satom, n_patom, 2,
-        );
-        for (a, b) in original.iter().zip(fc3.iter()) {
-            assert!((a - b).abs() < 1e-15);
+        for (index, value) in fc3.iter().enumerate() {
+            let (block, lmn) = (index / 27, index % 27);
+            let [l, m, n] = [lmn / 9, lmn / 3 % 3, lmn % 3];
+            let i = supercell.p2s[block / (N_SATOM * N_SATOM)] as usize;
+            let [j, k] = [block / N_SATOM % N_SATOM, block % N_SATOM];
+            let (a_p, [b, c]) = supercell.compact_indices(j, [i, k]);
+            let expected = original[((a_p * N_SATOM + b) * N_SATOM + c) * 27 + m * 9 + l * 3 + n];
+            assert_eq!(*value, expected, "i={i} j={j} k={k}");
         }
     }
 
     #[test]
-    fn transpose_compact_fc3_type01_is_involution() {
+    fn transpose_compact_fc3_is_involution() {
         // With trivial (identity) symmetry and n_patom = n_satom, the
-        // type=0 / type=1 swap is its own inverse as well.
+        // swap is its own inverse.
         let n = 3;
         let size = n * n * n * 27;
         let p2s: Vec<i64> = (0..n as i64).collect();
         let s2pp = p2s.clone();
         let nsym_list = vec![0i64; n];
         let perms: Vec<i64> = (0..n as i64).collect();
-        for t_type in [0i64, 1] {
-            let mut fc3 = vec![0.0f64; size];
-            for (i, v) in fc3.iter_mut().enumerate() {
-                *v = ((i * 7 + t_type as usize * 5) % 59) as f64 - 29.0;
-            }
-            let original = fc3.clone();
-            transpose_compact_fc3(&mut fc3, &p2s, &s2pp, &nsym_list, &perms, n, n, t_type);
-            transpose_compact_fc3(&mut fc3, &p2s, &s2pp, &nsym_list, &perms, n, n, t_type);
-            for (a, b) in original.iter().zip(fc3.iter()) {
-                assert!((a - b).abs() < 1e-15, "t_type {} not involutive", t_type);
-            }
-        }
+        let original: Vec<f64> = (0..size).map(|i| ((i * 7) % 59) as f64 - 29.0).collect();
+        let mut fc3 = original.clone();
+        transpose_compact_fc3(&mut fc3, &p2s, &s2pp, &nsym_list, &perms, n, n);
+        transpose_compact_fc3(&mut fc3, &p2s, &s2pp, &nsym_list, &perms, n, n);
+        assert_eq!(fc3, original);
     }
 
     #[test]
