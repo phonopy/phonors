@@ -3468,21 +3468,6 @@ fn py_detailed_imag_self_energy_with_g<'py>(
     Ok(())
 }
 
-/// Free the work arrays that the threads keep for ``pp_collision``,
-/// ``collision_at_grid_point`` and the functions related to them.
-///
-/// Each thread keeps arrays of the square of the number of bands until
-/// the end of the process.  They are allocated again at the next call.
-/// Must only be called when no Rust collision kernel is in flight;
-/// calling it from inside a rayon parallel context would deadlock.
-#[pyfunction]
-#[pyo3(name = "release_collision_scratch")]
-fn py_release_collision_scratch(py: Python<'_>) {
-    py.detach(|| {
-        pp_collision::release_scratch();
-    });
-}
-
 /// Return the size of the rayon worker pool used by phonors.
 ///
 /// This reports rayon's configured thread count (controllable via the
@@ -3497,347 +3482,12 @@ fn py_rayon_max_threads() -> usize {
     rayon::current_num_threads()
 }
 
-/// Low-memory driver: tetrahedron-method gamma accumulation at a grid
-/// point.  Mirrors ``phono3py._phono3py.pp_collision``.
-///
-/// Shapes:
-/// - ``collisions`` (out): ``(num_temps, num_band0)`` ``float64`` when
-///   ``is_n_u = False``, or ``(2, num_temps, num_band0)`` when ``True``
-///   (layer 0 = Normal, layer 1 = Umklapp).
-/// - ``relative_grid_address``: ``(24, 4, 3)`` ``int64``.
-/// - ``frequencies``: ``(num_grid, num_band)`` ``float64``.
-/// - ``eigenvectors``: ``(num_grid, num_band, num_band)`` ``complex128``.
-/// - ``triplets``: ``(num_triplets, 3)`` ``int64``.
-/// - ``triplet_weights``: ``(num_triplets,)`` ``int64``.
-/// - ``bz_grid_addresses``: ``(num_grid, 3)`` ``int64``.
-/// - ``bz_map``: flat BZ map (``int64``); layout is selected by
-///   ``bz_grid_type`` (1 = sparse, 2 = dense).
-/// - ``d_diag``: ``(3,)`` ``int64``.
-/// - ``q_mat``: ``(3, 3)`` ``int64``.
-/// - ``fc3`` / ``fc3_nonzero_indices`` / ``svecs`` / ``multiplicity``
-///   / ``masses`` / ``p2s_map`` / ``s2p_map`` / ``band_indices``
-///   / ``all_shortest``: same layouts as in ``interaction``.
-/// - ``temperatures_thz``: ``(num_temps,)`` ``float64``.
-#[pyfunction]
-#[pyo3(name = "pp_collision")]
-#[pyo3(signature = (
-    collisions, relative_grid_address, frequencies, eigenvectors, triplets,
-    triplet_weights, bz_grid_addresses, bz_map, bz_grid_type, d_diag, q_mat, fc3,
-    fc3_nonzero_indices, svecs, multiplicity, masses, p2s_map, s2p_map,
-    band_indices, temperatures_thz, is_n_u, make_r0_average,
-    all_shortest, cutoff_frequency, is_compact_fc3, degenerate_ids=None,
-))]
-#[allow(clippy::too_many_arguments)]
-fn py_pp_collision<'py>(
-    py: Python<'py>,
-    mut collisions: PyReadwriteArrayDyn<'py, f64>,
-    relative_grid_address: PyReadonlyArray3<'py, i64>,
-    frequencies: PyReadonlyArray2<'py, f64>,
-    eigenvectors: PyReadonlyArray3<'py, Complex64>,
-    triplets: PyReadonlyArray2<'py, i64>,
-    triplet_weights: PyReadonlyArray1<'py, i64>,
-    bz_grid_addresses: PyReadonlyArray2<'py, i64>,
-    bz_map: PyReadonlyArray1<'py, i64>,
-    bz_grid_type: i64,
-    d_diag: PyReadonlyArray1<'py, i64>,
-    q_mat: PyReadonlyArray2<'py, i64>,
-    fc3: PyReadonlyArray6<'py, f64>,
-    fc3_nonzero_indices: PyReadonlyArray3<'py, i8>,
-    svecs: PyReadonlyArray2<'py, f64>,
-    multiplicity: PyReadonlyArray3<'py, i64>,
-    masses: PyReadonlyArray1<'py, f64>,
-    p2s_map: PyReadonlyArray1<'py, i64>,
-    s2p_map: PyReadonlyArray1<'py, i64>,
-    band_indices: PyReadonlyArray1<'py, i64>,
-    temperatures_thz: PyReadonlyArray1<'py, f64>,
-    is_n_u: bool,
-    make_r0_average: bool,
-    all_shortest: PyReadonlyArray3<'py, i8>,
-    cutoff_frequency: f64,
-    is_compact_fc3: bool,
-    degenerate_ids: Option<PyReadonlyArray2<'py, i64>>,
-) -> PyResult<()> {
-    let deg_ids = degenerate_ids_slice(&degenerate_ids, &frequencies)?;
-    let num_patom = p2s_map.shape()[0];
-    let num_satom = s2p_map.shape()[0];
-    let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-    let num_band0 = band_indices.shape()[0];
-    let num_temps = temperatures_thz.shape()[0];
-    let expected_shape: &[usize] = if is_n_u {
-        &[2, num_temps, num_band0]
-    } else {
-        &[num_temps, num_band0]
-    };
-    if collisions.shape() != expected_shape {
-        return Err(PyValueError::new_err(
-            "collisions shape must be (num_temps, num_band0) or (2, num_temps, num_band0)",
-        ));
-    }
-    let rga = relative_grid_addresses(&relative_grid_address)?;
-    let d3 = vec3_i(&d_diag)?;
-    let q3 = mat3_i(&q_mat)?;
-
-    if fc3.shape() != [num_rows, num_satom, num_satom, 3, 3, 3] {
-        return Err(PyValueError::new_err(
-            "fc3 must have shape (num_rows, num_satom, num_satom, 3, 3, 3)",
-        ));
-    }
-    if fc3_nonzero_indices.shape() != [num_rows, num_satom, num_satom] {
-        return Err(PyValueError::new_err(
-            "fc3_nonzero_indices must match fc3.shape[:3]",
-        ));
-    }
-    if all_shortest.shape() != [num_patom, num_satom, num_satom] {
-        return Err(PyValueError::new_err(
-            "all_shortest must have shape (num_patom, num_satom, num_satom)",
-        ));
-    }
-    if svecs.shape().len() != 2 || svecs.shape()[1] != 3 {
-        return Err(PyValueError::new_err("svecs must have shape (n, 3)"));
-    }
-    if multiplicity.shape() != [num_satom, num_patom, 2] {
-        return Err(PyValueError::new_err(
-            "multiplicity must have shape (num_satom, num_patom, 2)",
-        ));
-    }
-    if masses.shape() != [num_patom] {
-        return Err(PyValueError::new_err("masses must have shape (num_patom,)"));
-    }
-
-    let complex_readonly_as_cmplx = |s: &[Complex64]| -> &[Cmplx] {
-        let n = s.len();
-        let ptr = s.as_ptr() as *const Cmplx;
-        unsafe { std::slice::from_raw_parts(ptr, n) }
-    };
-
-    let freqs_slice = c_slice(&frequencies, "frequencies must be C-contiguous")?;
-    let eig_flat = c_slice(&eigenvectors, "eigenvectors must be C-contiguous")?;
-    let eig_cmplx = complex_readonly_as_cmplx(eig_flat);
-    let triplets_flat = c_slice(&triplets, "triplets must be C-contiguous")?;
-    let triplets_slice: &[[i64; 3]] = group_as_array(triplets_flat);
-    let weights_slice = c_slice(&triplet_weights, "triplet_weights must be C-contiguous")?;
-    let addr_flat = c_slice(&bz_grid_addresses, "bz_grid_addresses must be C-contiguous")?;
-    let addr_slice: &[[i64; 3]] = group_as_array(addr_flat);
-    let bzmap_slice = c_slice(&bz_map, "bz_map must be C-contiguous")?;
-    let fc3_slice = c_slice(&fc3, "fc3 must be C-contiguous")?;
-    let nonzero_slice = c_slice(
-        &fc3_nonzero_indices,
-        "fc3_nonzero_indices must be C-contiguous",
-    )?;
-    let svecs_flat = c_slice(&svecs, "svecs must be C-contiguous")?;
-    let svecs_slice: &[[f64; 3]] = group_as_array(svecs_flat);
-    let multi_flat = c_slice(&multiplicity, "multiplicity must be C-contiguous")?;
-    let multi_slice: &[[i64; 2]] = group_as_array(multi_flat);
-    let masses_slice = c_slice(&masses, "masses must be C-contiguous")?;
-    let p2s_slice = c_slice(&p2s_map, "p2s_map must be C-contiguous")?;
-    let s2p_slice = c_slice(&s2p_map, "s2p_map must be C-contiguous")?;
-    let band_slice = c_slice(&band_indices, "band_indices must be C-contiguous")?;
-    let all_short_slice = c_slice(&all_shortest, "all_shortest must be C-contiguous")?;
-    let temps_slice = c_slice(&temperatures_thz, "temperatures_thz must be C-contiguous")?;
-
-    let out_slice = c_slice_mut(&mut collisions, "collisions must be C-contiguous")?;
-
-    py.detach(|| {
-        let atom_triplets = real_to_reciprocal::AtomTriplets {
-            svecs: svecs_slice,
-            num_satom,
-            num_patom,
-            multiplicity: multi_slice,
-            p2s_map: p2s_slice,
-            s2p_map: s2p_slice,
-            make_r0_average,
-            all_shortest: all_short_slice,
-            nonzero_indices: nonzero_slice,
-        };
-        let bzgrid = BzGridView {
-            d_diag: d3,
-            addresses: addr_slice,
-            gp_map: bzmap_slice,
-            bz_grid_type,
-        };
-        let data = pp_collision::CollisionData {
-            frequencies: freqs_slice,
-            eigenvectors: eig_cmplx,
-            bz_grid_addresses: addr_slice,
-            d_diag: d3,
-            q_mat: q3,
-            fc3: fc3_slice,
-            is_compact_fc3,
-            atom_triplets: &atom_triplets,
-            masses: masses_slice,
-            band_indices: band_slice,
-            temperatures_thz: temps_slice,
-            is_n_u,
-            cutoff_frequency,
-        };
-        let method = pp_collision::WeightMethod::tetrahedron(&rga, &bzgrid, deg_ids);
-        pp_collision::get_pp_collision(out_slice, &data, &method, triplets_slice, weights_slice)
-    })
-    .map_err(|e| match e {
-        BzGridError::BadGridType => PyValueError::new_err("bz_grid_type must be 1 or 2"),
-        BzGridError::BadTpType => PyValueError::new_err("tp_type must be 2, 3, or 4"),
-    })?;
-    Ok(())
-}
-
-/// Low-memory driver: Gaussian-smearing gamma accumulation at a grid
-/// point.  Mirrors ``phono3py._phono3py.pp_collision_with_sigma``.
-///
-/// ``sigma_cutoff <= 0`` disables the cutoff-skip optimisation (matches
-/// C semantics).  Shape conventions otherwise mirror ``pp_collision``.
-#[pyfunction]
-#[pyo3(name = "pp_collision_with_sigma")]
-#[allow(clippy::too_many_arguments)]
-fn py_pp_collision_with_sigma<'py>(
-    py: Python<'py>,
-    mut collisions: PyReadwriteArrayDyn<'py, f64>,
-    sigma: f64,
-    sigma_cutoff: f64,
-    frequencies: PyReadonlyArray2<'py, f64>,
-    eigenvectors: PyReadonlyArray3<'py, Complex64>,
-    triplets: PyReadonlyArray2<'py, i64>,
-    triplet_weights: PyReadonlyArray1<'py, i64>,
-    bz_grid_addresses: PyReadonlyArray2<'py, i64>,
-    d_diag: PyReadonlyArray1<'py, i64>,
-    q_mat: PyReadonlyArray2<'py, i64>,
-    fc3: PyReadonlyArray6<'py, f64>,
-    fc3_nonzero_indices: PyReadonlyArray3<'py, i8>,
-    svecs: PyReadonlyArray2<'py, f64>,
-    multiplicity: PyReadonlyArray3<'py, i64>,
-    masses: PyReadonlyArray1<'py, f64>,
-    p2s_map: PyReadonlyArray1<'py, i64>,
-    s2p_map: PyReadonlyArray1<'py, i64>,
-    band_indices: PyReadonlyArray1<'py, i64>,
-    temperatures_thz: PyReadonlyArray1<'py, f64>,
-    is_n_u: bool,
-    make_r0_average: bool,
-    all_shortest: PyReadonlyArray3<'py, i8>,
-    cutoff_frequency: f64,
-    is_compact_fc3: bool,
-) -> PyResult<()> {
-    let num_patom = p2s_map.shape()[0];
-    let num_satom = s2p_map.shape()[0];
-    let num_rows = if is_compact_fc3 { num_patom } else { num_satom };
-    let num_band0 = band_indices.shape()[0];
-    let num_temps = temperatures_thz.shape()[0];
-    let expected_shape: &[usize] = if is_n_u {
-        &[2, num_temps, num_band0]
-    } else {
-        &[num_temps, num_band0]
-    };
-    if collisions.shape() != expected_shape {
-        return Err(PyValueError::new_err(
-            "collisions shape must be (num_temps, num_band0) or (2, num_temps, num_band0)",
-        ));
-    }
-    let d3 = vec3_i(&d_diag)?;
-    let q3 = mat3_i(&q_mat)?;
-
-    if fc3.shape() != [num_rows, num_satom, num_satom, 3, 3, 3] {
-        return Err(PyValueError::new_err(
-            "fc3 must have shape (num_rows, num_satom, num_satom, 3, 3, 3)",
-        ));
-    }
-    if fc3_nonzero_indices.shape() != [num_rows, num_satom, num_satom] {
-        return Err(PyValueError::new_err(
-            "fc3_nonzero_indices must match fc3.shape[:3]",
-        ));
-    }
-    if all_shortest.shape() != [num_patom, num_satom, num_satom] {
-        return Err(PyValueError::new_err(
-            "all_shortest must have shape (num_patom, num_satom, num_satom)",
-        ));
-    }
-    if svecs.shape().len() != 2 || svecs.shape()[1] != 3 {
-        return Err(PyValueError::new_err("svecs must have shape (n, 3)"));
-    }
-    if multiplicity.shape() != [num_satom, num_patom, 2] {
-        return Err(PyValueError::new_err(
-            "multiplicity must have shape (num_satom, num_patom, 2)",
-        ));
-    }
-    if masses.shape() != [num_patom] {
-        return Err(PyValueError::new_err("masses must have shape (num_patom,)"));
-    }
-
-    let complex_readonly_as_cmplx = |s: &[Complex64]| -> &[Cmplx] {
-        let n = s.len();
-        let ptr = s.as_ptr() as *const Cmplx;
-        unsafe { std::slice::from_raw_parts(ptr, n) }
-    };
-
-    let freqs_slice = c_slice(&frequencies, "frequencies must be C-contiguous")?;
-    let eig_flat = c_slice(&eigenvectors, "eigenvectors must be C-contiguous")?;
-    let eig_cmplx = complex_readonly_as_cmplx(eig_flat);
-    let triplets_flat = c_slice(&triplets, "triplets must be C-contiguous")?;
-    let triplets_slice: &[[i64; 3]] = group_as_array(triplets_flat);
-    let weights_slice = c_slice(&triplet_weights, "triplet_weights must be C-contiguous")?;
-    let addr_flat = c_slice(&bz_grid_addresses, "bz_grid_addresses must be C-contiguous")?;
-    let addr_slice: &[[i64; 3]] = group_as_array(addr_flat);
-    let fc3_slice = c_slice(&fc3, "fc3 must be C-contiguous")?;
-    let nonzero_slice = c_slice(
-        &fc3_nonzero_indices,
-        "fc3_nonzero_indices must be C-contiguous",
-    )?;
-    let svecs_flat = c_slice(&svecs, "svecs must be C-contiguous")?;
-    let svecs_slice: &[[f64; 3]] = group_as_array(svecs_flat);
-    let multi_flat = c_slice(&multiplicity, "multiplicity must be C-contiguous")?;
-    let multi_slice: &[[i64; 2]] = group_as_array(multi_flat);
-    let masses_slice = c_slice(&masses, "masses must be C-contiguous")?;
-    let p2s_slice = c_slice(&p2s_map, "p2s_map must be C-contiguous")?;
-    let s2p_slice = c_slice(&s2p_map, "s2p_map must be C-contiguous")?;
-    let band_slice = c_slice(&band_indices, "band_indices must be C-contiguous")?;
-    let all_short_slice = c_slice(&all_shortest, "all_shortest must be C-contiguous")?;
-    let temps_slice = c_slice(&temperatures_thz, "temperatures_thz must be C-contiguous")?;
-
-    let out_slice = c_slice_mut(&mut collisions, "collisions must be C-contiguous")?;
-
-    py.detach(|| {
-        let atom_triplets = real_to_reciprocal::AtomTriplets {
-            svecs: svecs_slice,
-            num_satom,
-            num_patom,
-            multiplicity: multi_slice,
-            p2s_map: p2s_slice,
-            s2p_map: s2p_slice,
-            make_r0_average,
-            all_shortest: all_short_slice,
-            nonzero_indices: nonzero_slice,
-        };
-        let data = pp_collision::CollisionData {
-            frequencies: freqs_slice,
-            eigenvectors: eig_cmplx,
-            bz_grid_addresses: addr_slice,
-            d_diag: d3,
-            q_mat: q3,
-            fc3: fc3_slice,
-            is_compact_fc3,
-            atom_triplets: &atom_triplets,
-            masses: masses_slice,
-            band_indices: band_slice,
-            temperatures_thz: temps_slice,
-            is_n_u,
-            cutoff_frequency,
-        };
-        let method = pp_collision::WeightMethod::Gaussian {
-            sigma,
-            cutoff: sigma * sigma_cutoff,
-        };
-        pp_collision::get_pp_collision(out_slice, &data, &method, triplets_slice, weights_slice)
-    })
-    .map_err(|e| match e {
-        BzGridError::BadGridType => PyValueError::new_err("bz_grid_type must be 1 or 2"),
-        BzGridError::BadTpType => PyValueError::new_err("tp_type must be 2, 3, or 4"),
-    })?;
-    Ok(())
-}
-
 /// Low-memory gamma driver for one grid point with multiple sigmas.
 ///
 /// Folds the Python-side per-gp flow (set_grid_point +
-/// get_triplets_at_q + per-sigma pp_collision / pp_collision_with_sigma
-/// loop) into a single call so that rayon workers stay warm across
-/// sigma iterations and the GIL is released only once per gp.
+/// get_triplets_at_q + loop over the sigmas) into a single call so that
+/// rayon workers stay warm across sigma iterations and the GIL is
+/// released only once per gp.
 ///
 /// Assumes phonons are pre-computed (``Interaction.phonon_all_done()``
 /// is True) and no ``q_direction`` Gamma special handling is needed.
@@ -3861,7 +3511,17 @@ fn py_pp_collision_with_sigma<'py>(
 /// - ``bz_triplets_q_mat``: ``(3, 3)`` ``int64``.  Use
 ///   ``tmat_inv_int @ bz_grid.Q`` (caller-side).
 /// - ``q_mat``: ``(3, 3)`` ``int64``.  Use ``bz_grid.Q``.
-/// - Remaining arrays mirror ``pp_collision`` layouts.
+/// - ``relative_grid_address``: ``(24, 4, 3)`` ``int64``.
+/// - ``frequencies``: ``(num_grid, num_band)`` ``float64``.
+/// - ``eigenvectors``: ``(num_grid, num_band, num_band)`` ``complex128``.
+/// - ``bz_grid_addresses``: ``(num_grid, 3)`` ``int64``.
+/// - ``bz_map``: flat BZ map (``int64``); layout is selected by
+///   ``bz_grid_type`` (1 = sparse, 2 = dense).
+/// - ``d_diag``: ``(3,)`` ``int64``.
+/// - ``fc3`` / ``fc3_nonzero_indices`` / ``svecs`` / ``multiplicity``
+///   / ``masses`` / ``p2s_map`` / ``s2p_map`` / ``band_indices``
+///   / ``all_shortest``: same layouts as in ``interaction``.
+/// - ``temperatures_thz``: ``(num_temps,)`` ``float64``.
 #[pyfunction]
 #[pyo3(name = "collision_at_grid_point")]
 #[pyo3(signature = (
@@ -6402,10 +6062,7 @@ fn phonors(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_imag_self_energy_with_g, m)?)?;
     m.add_function(wrap_pyfunction!(py_detailed_imag_self_energy_with_g, m)?)?;
     m.add_function(wrap_pyfunction!(py_interaction, m)?)?;
-    m.add_function(wrap_pyfunction!(py_release_collision_scratch, m)?)?;
     m.add_function(wrap_pyfunction!(py_rayon_max_threads, m)?)?;
-    m.add_function(wrap_pyfunction!(py_pp_collision, m)?)?;
-    m.add_function(wrap_pyfunction!(py_pp_collision_with_sigma, m)?)?;
     m.add_function(wrap_pyfunction!(py_collision_at_grid_point, m)?)?;
     m.add_function(wrap_pyfunction!(py_isotope_strength, m)?)?;
     m.add_function(wrap_pyfunction!(py_thm_isotope_strength, m)?)?;

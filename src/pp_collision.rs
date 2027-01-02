@@ -13,8 +13,8 @@
 //! Therefore the work arrays of a thread have sizes of the square of the number
 //! of bands, and not of its cube.
 
-use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Mutex;
 
 use faer::mat::MatRef;
 use rayon::prelude::*;
@@ -266,6 +266,14 @@ fn get_gammas(
             &eigvecs0,
         );
 
+        // A task takes the work arrays that were returned last.  They are not
+        // more than the threads, because a task has no parallel loop in it.
+        let scratches: Mutex<Vec<Scratch>> = Mutex::new(
+            (0..rayon::current_num_threads())
+                .map(|_| Scratch::new(num_band, fc3_at_q0.sizes_of_sums()))
+                .collect(),
+        );
+
         // gamma of a task, `[band][triplet][temperature]`.
         let compute = |(bands, indices): &(Range<usize>, &[usize])| {
             let inputs = indices
@@ -274,25 +282,25 @@ fn get_gammas(
                 .collect::<Result<Vec<_>, _>>()?;
             let mut out = vec![0.0; bands.len() * indices.len() * num_temps];
             let mut slots = out.chunks_mut(num_temps);
-            SCRATCH.with_borrow_mut(|scratch| {
-                for s0 in bands.clone() {
-                    let f0 = freqs0[data.band_indices[s0] as usize];
-                    let mut previous: Option<usize> = None;
-                    for (&n, input) in indices.iter().zip(&inputs) {
-                        let slot = slots.next().unwrap();
-                        if f0 > data.cutoff_frequency {
-                            let num_done = match previous {
-                                None => 0,
-                                Some(p) if remainder(p, 1) != remainder(n, 1) => 1,
-                                Some(_) => 2,
-                            };
-                            fc3_at_q0.sum_over_lbar(&mut scratch.sums, s0, address1(n), num_done);
-                            add_gamma(slot, data, &positions, input, f0, scratch);
-                            previous = Some(n);
-                        }
+            let mut scratch = scratches.lock().unwrap().pop().unwrap();
+            for s0 in bands.clone() {
+                let f0 = freqs0[data.band_indices[s0] as usize];
+                let mut previous: Option<usize> = None;
+                for (&n, input) in indices.iter().zip(&inputs) {
+                    let slot = slots.next().unwrap();
+                    if f0 > data.cutoff_frequency {
+                        let num_done = match previous {
+                            None => 0,
+                            Some(p) if remainder(p, 1) != remainder(n, 1) => 1,
+                            Some(_) => 2,
+                        };
+                        fc3_at_q0.sum_over_lbar(&mut scratch.sums, s0, address1(n), num_done);
+                        add_gamma(slot, data, &positions, input, f0, &mut scratch);
+                        previous = Some(n);
                     }
                 }
-            });
+            }
+            scratches.lock().unwrap().push(scratch);
             Ok(out)
         };
         let tasks = divide_work(indices, num_band0, |&n, &next| {
@@ -384,7 +392,6 @@ impl<'a> TripletInput<'a> {
 
 /// Work arrays of a thread.  The matrices are row-major and have `num_band^2`
 /// elements.
-#[derive(Default)]
 struct Scratch {
     /// Results of the three sums of `Fc3AtQ0::sum_over_lbar`.
     sums: [Vec<YzBlock>; 3],
@@ -402,17 +409,25 @@ struct Scratch {
     g_zero: Vec<i8>,
 }
 
-thread_local! {
-    /// The arrays are kept for the next calls.  Allocating them in each task
-    /// increased the memory that is not returned to the system.
-    static SCRATCH: RefCell<Scratch> = RefCell::default();
-}
-
-/// Free the work arrays of all the threads.
-///
-/// This must not be called in a parallel loop of rayon.
-pub fn release_scratch() {
-    rayon::broadcast(|_| SCRATCH.take());
+impl Scratch {
+    /// Reserve the memory of the arrays without writing to it.
+    ///
+    /// This is called by the thread that calls `get_gammas`, and not by the
+    /// threads that use the arrays.  glibc can keep tens of MB that each thread
+    /// of a parallel loop allocated, after they are freed.
+    fn new(num_band: usize, sizes_of_sums: [usize; 3]) -> Self {
+        let size = num_band * num_band;
+        Self {
+            sums: sizes_of_sums.map(Vec::with_capacity),
+            fc3_reciprocal: Vec::with_capacity(size),
+            eigvecs1: Vec::with_capacity(size),
+            eigvecs2: Vec::with_capacity(size),
+            product: Vec::with_capacity(size),
+            fc3_normal: Vec::with_capacity(size),
+            g: Vec::with_capacity(2 * size),
+            g_zero: Vec::with_capacity(size),
+        }
+    }
 }
 
 /// Add gamma of one band at q0 and one triplet at each temperature.
